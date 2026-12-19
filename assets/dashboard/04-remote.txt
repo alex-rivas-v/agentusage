@@ -1,0 +1,29 @@
+  -=#  AgentUsage v0.1.0                                13-19 Dec 2026  |  UTC
+
+  6.64M tokens  /  last 7 days                       Today so far     709.5K
+                                                     Last 30 days      6.64M ~
+  1.65M |                   ###         ___          Breakdown  /  7 days
+        |                   ###         ###          # Codex           2.69M
+   1.1M | ###               ###   ===   ###
+        | ###               ###   ###   ###   ===    + OpenCode        3.96M
+   550K | ###   ###   ___   ###   ###   ###   ###      Input           3.87M
+        | ###   ###   ###   ###   ###   ###   ###      +- Cached       1.54M
+      0 +-----------------------------------------     +- Cache write  29.5K
+          Sun   Mon   Tue   Wed   Thu   Fri   Sat      Output            90K
+         1.11M 489K  321K  1.65M 970K  1.4M  710K      Cache hit       39.7%
+
+  ###################+++++++++++++++++++++++++++++
+  # Codex  2.69M  40.4%   + OpenCode  3.96M  59.6%
+
+  Subscription quota
+    Codex  remote | account
+      5-hour  [#########---] 75% left  resets 4h 59m
+      Weekly  [------------] 2% left  resets 1d 7h
+    OpenCode Go  remote | workspace
+      Rolling [########----] 70% left  resets 4h 59m
+      Weekly  [##----------] 15% left  resets 1d 23h | rate-limited
+      Monthly [######------] 52% left  resets 17d 23h
+
+  ~ Partial coverage  |  23 of 30 days unavailable
+
+  Totals match date labels. Codex day boundaries may differ from UTC.

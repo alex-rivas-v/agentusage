@@ -1,0 +1,17 @@
+/target/
+sessions/
+archived_sessions/
+private/
+data/
+.env
+.env.*
+*.db
+*.db-*
+*.sqlite*
+*.log
+*.jsonl
+!tests/fixtures/*.synthetic.jsonl
+*.jsonl.gz
+*.jsonl.zst
+auth.json
+credentials.json

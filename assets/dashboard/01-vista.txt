@@ -1,0 +1,25 @@
+  -=#  AgentUsage v0.1.0                          13-19 Dec 2026  |  UTC+00:00
+
+  7.21M tokens  /  last 7 days                       Today so far       761K
+                                                     Last 30 days      7.21M ~
+  1.79M |                   ###         ___          Breakdown  /  7 days
+        |                   ###         ###          # Codex           1.88M
+  1.19M | ###               ###   ===   ###            Input           1.79M
+        | ###               ###   ###   ###   ===      +- Cached       1.19M
+   595K | ###   ###   ___   ###   ###   ###   ###      +- Cache write      0
+        | ###   ###   ###   ###   ###   ###   ###      Output            90K
+      0 +-----------------------------------------     +- Reasoning    23.5K
+          Sun   Mon   Tue   Wed   Thu   Fri   Sat      Cache hit       66.5%
+         1.2M  543K  356K  1.79M 1.05M 1.51M 761K
+                                                     + OpenCode        5.33M
+  #############+++++++++++++++++++++++++++++++++++     Input           5.18M
+  # Codex  1.88M  26.1%   + OpenCode  5.33M  73.9%     +- Cached       2.05M
+                                                       +- Cache write    59K
+                                                       Output         149.5K
+                                                       +- Reasoning    29.5K
+                                                       Cache hit       39.6%
+
+  Subscription quota
+  unavailable | local mode
+
+  ~ Partial coverage  |  23 of 30 days unavailable
