@@ -22,6 +22,18 @@ AgentUsage is a fast, privacy-first Rust CLI that shows how many tokens your cod
 
 ## Installation
 
+Install the latest release with one command:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/alex-rivas-v/agentusage/main/install.sh | sh
+```
+
+The installer downloads the Linux x86_64 binary, checksum file and notices bundle from the latest [GitHub Release](https://github.com/alex-rivas-v/agentusage/releases/latest), verifies the SHA256 checksums before changing anything, and installs to `$HOME/.local/bin/agentusage`. It never uses sudo or edits your shell configuration. It prints a `PATH` instruction if `$HOME/.local/bin` is not already on your `PATH`.
+
+Re-running the command upgrades an existing installation. AgentUsage configuration and credentials are left untouched. The notices bundle is kept at `$HOME/.local/share/agentusage/agentusage-linux-x86_64-notices.tar.gz`; it contains the third-party and Rust standard-library notices for the static build.
+
+### Manual installation
+
 Download `agentusage-linux-x86_64`, `agentusage-linux-x86_64-notices.tar.gz` and `agentusage-linux-x86_64.sha256` from the same [GitHub Release](https://github.com/alex-rivas-v/agentusage/releases/latest) into one directory. In that directory, verify the checksum **before** installing; stop if verification fails.
 
 ```sh
@@ -30,7 +42,7 @@ sha256sum -c agentusage-linux-x86_64.sha256 &&
   "$HOME/.local/bin/agentusage" --version
 ```
 
-Keep `agentusage-linux-x86_64-notices.tar.gz` with distributions of the binary: it contains the third-party and Rust standard-library notices for the static build. Add `$HOME/.local/bin` to your `PATH` if needed.
+Keep `agentusage-linux-x86_64-notices.tar.gz` with distributions of the binary. Add `$HOME/.local/bin` to your `PATH` if needed.
 
 ## Quick start
 
