@@ -247,32 +247,65 @@ fn codex_remote_failure_falls_back_to_local_without_adding_remote_fields() {
 }
 
 #[test]
-fn codex_models_fallback_does_not_execute_remote_interface() {
+fn codex_models_fallback_preserves_remote_quota_without_remote_usage() {
     let f = Fixture::new();
     f.write("sessions", &FIXTURE.replace("synthetic-model", "example"));
     let marker = f.0.join("codex-models-ran");
-    let codex = write_script(
-        &f,
-        "marker-codex",
-        &format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+    let body = CODEX_SUCCESS.replacen(
+        "#!/bin/sh\n",
+        &format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        1,
     );
+    let codex = write_script(&f, "marker-codex", &body);
     let mut command = remote_command(&f);
-    command
-        .env("AGENTUSAGE_CODEX_BIN", codex)
-        .args(["models", "--remote", "--agent", "codex", "--json"]);
+    command.env("AGENTUSAGE_CODEX_BIN", &codex).args([
+        "models",
+        "--remote",
+        "--agent",
+        "codex",
+        "--to",
+        "2025-01-03",
+        "--json",
+    ]);
     let (json, _) = run(&mut command, 0);
-    assert!(!marker.exists());
+    assert!(marker.exists());
     assert_eq!(json["rows"][0]["key"]["model"], "example");
     assert_eq!(json["rows"][0]["metrics"]["total"], 120);
     let remote = &json["remote"]["sources"][0];
+    assert_eq!(remote["provenance"], "local");
+    assert_eq!(remote["scope"], "device");
     assert_eq!(remote["fallback"], true);
+    assert_eq!(remote["coverage"], "complete");
+    assert_eq!(remote["quota_coverage"], "complete");
+    assert_eq!(remote["plan"], "plus");
+    assert_eq!(remote["quota"].as_array().unwrap().len(), 2);
+    assert_eq!(remote["quota"][0]["label"], "5-hour");
+    assert_eq!(remote["quota"][0]["remaining_percent"], 75.0);
+    let reasons = remote["reasons"].as_array().unwrap();
     assert!(
-        remote["reasons"]
-            .as_array()
-            .unwrap()
+        reasons
             .iter()
             .any(|value| value == "remote_unsupported_dimension")
     );
+    assert!(reasons.iter().any(|value| value == "local_fallback"));
+
+    let mut dashboard = remote_command(&f);
+    dashboard.env("AGENTUSAGE_CODEX_BIN", &codex).args([
+        "models",
+        "--remote",
+        "--agent",
+        "codex",
+        "--timezone",
+        "utc",
+        "--to",
+        "2025-01-03",
+        "--no-color",
+    ]);
+    let output = dashboard.output().unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("Subscription quota"), "{text}");
+    assert!(text.contains("75% left"), "{text}");
+    assert!(text.contains("quota remote"), "{text}");
 }
 
 #[test]
@@ -515,6 +548,49 @@ fn opencode_remote_filters_provider_aggregates_models_and_separates_costs() {
     );
     assert_eq!(model_rows[0]["metrics"]["total"], 197);
     assert_eq!(model_rows[1]["metrics"]["total"], 15);
+
+    let mut models_terminal = remote_command(&f);
+    models_terminal
+        .env("AGENTUSAGE_CURL_BIN", &curl)
+        .env("OPENCODE_GO_API_KEY", "quota-SENTINEL")
+        .env("OPENCODE_USAGE_KEY", "usage-SENTINEL")
+        .env("COLUMNS", "80")
+        .args([
+            "models",
+            "--remote",
+            "--agent",
+            "opencode",
+            "--timezone",
+            "utc",
+            "--from",
+            &yesterday.to_string(),
+            "--to",
+            &today.to_string(),
+            "--breakdown",
+            "--costs",
+            "--no-color",
+        ]);
+    let output = models_terminal.output().unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.is_ascii() && !text.contains('\x1b'));
+    assert!(
+        text.lines().all(|line| line.chars().count() <= 80),
+        "{text}"
+    );
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(text.contains("Breakdown"), "{text}");
+    assert!(flat.contains("Reported costs"), "{text}");
+    assert!(flat.contains("provider-reported"), "{text}");
+    assert!(flat.contains("Provider / model"), "{text}");
+    assert!(flat.contains("Requests"), "{text}");
+    assert!(flat.contains("Cost (USD)"), "{text}");
+    assert!(flat.contains("opencode-go / model-a 3 16.12 USD"), "{text}");
+    assert!(flat.contains("opencode-go / model-b 1 0.00 USD"), "{text}");
+    assert!(
+        text.find("opencode-go / model-a").unwrap() < text.find("opencode-go / model-b").unwrap()
+    );
+    assert!(!text.contains("SENTINEL"));
 
     let mut dashboard = remote_command(&f);
     dashboard
@@ -843,6 +919,7 @@ fn independent_remote_providers_are_fetched_concurrently() {
     let (today, _) = today_timestamp();
     let codex_start = f.0.join("codex-start");
     let codex_end = f.0.join("codex-end");
+    let codex_seen = f.0.join("codex-seen");
     let opencode_start = f.0.join("opencode-start");
     let opencode_end = f.0.join("opencode-end");
     let opencode_seen = f.0.join("opencode-seen");
@@ -850,9 +927,10 @@ fn independent_remote_providers_are_fetched_concurrently() {
         &f,
         "slow-codex",
         &format!(
-            "#!/bin/sh\ndate +%s%N > '{}'\nsleep 0.4\ndate +%s%N > '{}'\nexit 1\n",
-            codex_start.display(),
-            codex_end.display()
+            "#!/bin/sh\nif [ ! -f '{seen}' ]; then touch '{seen}'; date +%s%N > '{start}'; sleep 0.4; date +%s%N > '{end}'; fi\nexit 1\n",
+            seen = codex_seen.display(),
+            start = codex_start.display(),
+            end = codex_end.display()
         ),
     );
     let opencode = write_script(
@@ -1253,6 +1331,55 @@ config=$(cat)"#);
 }
 
 #[test]
+fn cold_start_transient_timeout_retries_once_and_succeeds() {
+    let f = Fixture::new();
+    let today = Utc::now().date_naive();
+    let yesterday = today.checked_sub_days(Days::new(1)).unwrap();
+    let today_ms = today
+        .and_hms_opt(12, 0, 0)
+        .unwrap()
+        .and_utc()
+        .timestamp_millis();
+    let db = database(&f);
+    db.execute_batch(&format!(
+        "UPDATE session_message SET data=json_set(data,'$.time.completed',{today_ms});"
+    ))
+    .unwrap();
+    let marker = f.0.join("cold-timeout");
+    let script = opencode_script((today, yesterday)).replace(
+        "  *usage/export*)\n",
+        &format!(
+            "  *usage/export*)\nif [ ! -f '{0}' ]; then touch '{0}'; printf '__AGENTUSAGE_HTTP_STATUS__000'; exit 28; fi\n",
+            marker.display()
+        ),
+    );
+    let curl = write_script(&f, "fake-curl", &script);
+    let mut command = remote_command(&f);
+    command
+        .env("AGENTUSAGE_CURL_BIN", &curl)
+        .env("OPENCODE_GO_API_KEY", "quota-SENTINEL")
+        .env("OPENCODE_USAGE_KEY", "usage-SENTINEL")
+        .args([
+            "daily",
+            "--remote",
+            "--agent",
+            "opencode",
+            "--timezone",
+            "utc",
+            "--from",
+            &yesterday.to_string(),
+            "--to",
+            &today.to_string(),
+            "--json",
+        ]);
+    let (json, _) = run(&mut command, 0);
+    assert!(marker.exists());
+    assert_eq!(json["remote"]["sources"][0]["fallback"], false);
+    assert_eq!(json["remote"]["sources"][0]["provenance"], "remote");
+    assert_eq!(json["rows"][1]["metrics"]["total"], 197);
+}
+
+#[test]
 fn remote_calendar_preserves_days_and_filters_costs_in_non_utc_zone() {
     let f = Fixture::new();
     let (today, _) = today_timestamp();
@@ -1270,13 +1397,20 @@ fn remote_calendar_preserves_days_and_filters_costs_in_non_utc_zone() {
             .env("OPENCODE_USAGE_KEY", "SENTINEL")
             .args(["daily", "--agent", "opencode", "--json"])
             .args(&args);
-        let (json, _) = run(&mut command, 0);
+        let exit = if args[0] == "--from" { 0 } else { 1 };
+        let (json, _) = run(&mut command, exit);
         assert_eq!(json["timezone"], "utc");
         let source = &json["remote"]["sources"][0];
         assert_eq!(source["bucket_timezone"], "utc");
         assert_eq!(source["costs"].as_array().unwrap().len(), 1);
         let expected = if args[0] == "--to" { yesterday } else { today };
-        assert_eq!(json["rows"][0]["key"]["from"], expected.to_string());
+        let row = json["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["key"]["from"] == expected.to_string())
+            .unwrap();
+        assert_eq!(row["key"]["from"], expected.to_string());
         assert_eq!(source["costs"][0]["day"], expected.to_string());
     }
     let result = remote_command(&f)
@@ -1432,7 +1566,17 @@ esac
     let config = command().arg("config").output().unwrap();
     let output = String::from_utf8(config.stdout).unwrap();
     assert!(output.contains("Secret Service") && !output.contains("SENTINEL"));
-    let args = ["daily", "--agent", "opencode", "--json"];
+    let today_string = today.to_string();
+    let args = [
+        "daily",
+        "--agent",
+        "opencode",
+        "--from",
+        &today_string,
+        "--to",
+        &today_string,
+        "--json",
+    ];
     let (good, _) = run(command().args(args), 0);
     assert_eq!(good["remote"]["sources"][0]["fallback"], false);
     let (changed, _) = run(command().env("AGENTUSAGE_CURL_BIN", bad).args(args), 1);

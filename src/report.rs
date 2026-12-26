@@ -152,6 +152,10 @@ pub struct Row {
     pub cache_hit_ratio: Option<CacheHitRatio>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agents: Option<Vec<AgentDay>>,
+    #[serde(skip)]
+    pub agent_breakdown: Option<Vec<AgentDay>>,
+    #[serde(skip)]
+    pub latest: Option<DateTime<Utc>>,
 }
 
 impl Row {
@@ -170,6 +174,8 @@ impl Row {
             metrics,
             cache_hit_ratio,
             agents: None,
+            agent_breakdown: None,
+            latest: None,
         }
     }
 }
@@ -232,6 +238,7 @@ struct Aggregate {
     contributors: usize,
     partial: bool,
     agents: Vec<AgentDay>,
+    latest: Option<DateTime<Utc>>,
 }
 
 pub fn build(
@@ -349,7 +356,14 @@ pub fn build(
                         add(&mut aggregate.metrics, metrics)?;
                         aggregate.contributors += 1;
                         aggregate.partial |= status.coverage != Coverage::Complete;
-                        if matches!(group, Group::Chart | Group::Overview) {
+                        if matches!(
+                            group,
+                            Group::Chart
+                                | Group::Overview
+                                | Group::Daily
+                                | Group::Weekly
+                                | Group::Monthly
+                        ) {
                             aggregate.agents.push(AgentDay {
                                 agent: source,
                                 metrics,
@@ -373,7 +387,8 @@ pub fn build(
             }
             remote_fallback = Some(outcome.source);
         }
-        let mut source_groups = BTreeMap::new();
+        let mut source_groups =
+            BTreeMap::<GroupKey, (Option<Metrics>, Option<DateTime<Utc>>)>::new();
         let mut bad_dates = 0;
         let mut usable = false;
         let mut status = adapters::scan(source, root, |usage| {
@@ -436,7 +451,12 @@ pub fn build(
                     ),
                     Group::Agents => GroupKey::Agent(agent),
                 };
-                add(source_groups.entry(key).or_default(), record.metrics)?;
+                let entry = source_groups.entry(key).or_default();
+                add(&mut entry.0, record.metrics)?;
+                let occurred_at = record.occurred_at;
+                if entry.1.is_none_or(|latest| occurred_at > latest) {
+                    entry.1 = Some(occurred_at);
+                }
             }
             Ok(())
         })?;
@@ -445,13 +465,21 @@ pub fn build(
             status.reasons.insert("missing_time");
             status = status.finish(usable);
         }
-        for (key, metrics) in source_groups {
+        for (key, (metrics, latest)) in source_groups {
             let aggregate = groups.entry(key).or_default();
+            if let Some(latest) = latest
+                && aggregate.latest.is_none_or(|old| latest > old)
+            {
+                aggregate.latest = Some(latest);
+            }
             if let Some(metrics) = metrics {
                 add(&mut aggregate.metrics, metrics)?;
                 aggregate.contributors += 1;
                 aggregate.partial |= status.coverage != Coverage::Complete;
-                if matches!(group, Group::Chart | Group::Overview) {
+                if matches!(
+                    group,
+                    Group::Chart | Group::Overview | Group::Daily | Group::Weekly | Group::Monthly
+                ) {
                     aggregate.agents.push(AgentDay {
                         agent: source,
                         metrics,
@@ -502,11 +530,10 @@ pub fn build(
             } else {
                 Coverage::Complete
             };
-            report.rows.push(Row::new(
-                key,
-                coverage,
-                aggregate.metrics.unwrap_or_default(),
-            ));
+            let latest = aggregate.latest;
+            let mut row = Row::new(key, coverage, aggregate.metrics.unwrap_or_default());
+            row.latest = latest;
+            report.rows.push(row);
         }
     }
     report.coverage = if report
@@ -531,6 +558,16 @@ pub fn build(
     Ok(report)
 }
 
+fn combine_coverage(left: Coverage, right: Coverage) -> Coverage {
+    if left == Coverage::Complete && right == Coverage::Complete {
+        Coverage::Complete
+    } else if left == Coverage::Unavailable && right == Coverage::Unavailable {
+        Coverage::Unavailable
+    } else {
+        Coverage::Partial
+    }
+}
+
 fn calendar_rows(
     group: Group,
     start: NaiveDate,
@@ -546,7 +583,7 @@ fn calendar_rows(
         let to = group.period_end(from).expect("calendar report").min(end);
         let mut complete_days = 0;
         let mut metrics = None;
-        let mut agents = Vec::new();
+        let mut agents = BTreeMap::<Agent, (Option<Metrics>, Coverage)>::new();
         while days
             .peek()
             .is_some_and(|(key, _)| *key <= GroupKey::Day(to))
@@ -554,7 +591,11 @@ fn calendar_rows(
             let (_, day) = days.next().expect("peeked day");
             if let Some(daily_metrics) = day.metrics {
                 add(&mut metrics, daily_metrics)?;
-                agents = day.agents;
+                for agent in day.agents {
+                    let entry = agents.entry(agent.agent).or_insert((None, agent.coverage));
+                    add(&mut entry.0, agent.metrics)?;
+                    entry.1 = combine_coverage(entry.1, agent.coverage);
+                }
                 complete_days += i64::from(!day.partial && day.contributors == source_count);
             }
         }
@@ -574,8 +615,20 @@ fn calendar_rows(
             coverage,
             metrics.unwrap_or_default(),
         );
+        let agents: Vec<_> = agents
+            .into_iter()
+            .filter_map(|(agent, (metrics, coverage))| {
+                metrics.map(|metrics| AgentDay {
+                    agent,
+                    metrics,
+                    coverage,
+                })
+            })
+            .collect();
         if matches!(group, Group::Chart | Group::Overview) {
             row.agents = Some(agents);
+        } else if matches!(group, Group::Daily | Group::Weekly | Group::Monthly) {
+            row.agent_breakdown = Some(agents);
         }
         rows.push(row);
         let Some(next) = to.succ_opt() else { break };

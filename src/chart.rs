@@ -208,7 +208,7 @@ impl Bucket {
         if total == 0 {
             return Vec::new();
         }
-        self.stack_levels(total.div_ceil(step) as usize)
+        stack_levels(&self.values, total.div_ceil(step) as usize)
     }
 
     pub(crate) fn scaled_stack(&self, height: usize, peak: u128) -> (Vec<Option<Agent>>, usize) {
@@ -219,33 +219,53 @@ impl Bucket {
         let units = ((total * (height as u128) * 8 + peak / 2) / peak).max(1);
         let levels = (units.div_ceil(8) as usize).min(height);
         let part = (units - (levels as u128 - 1) * 8) as usize;
-        (self.stack_levels(levels), part)
+        (stacked_levels(&self.values, levels), part)
     }
+}
 
-    fn stack_levels(&self, levels: usize) -> Vec<Option<Agent>> {
-        let total = self.total();
-        if total == 0 || levels == 0 {
-            return Vec::new();
-        }
-        let active = self.values.values().filter(|&&value| value > 0).count();
-        if levels < active {
-            return vec![None; levels];
-        }
-        let mut stack = Vec::with_capacity(levels);
-        let mut running = 0u128;
-        let mut assigned = 0usize;
-        let mut remaining = active;
-        for (&agent, &value) in self.values.iter().filter(|&(_, &value)| value > 0) {
-            running += value;
-            remaining -= 1;
-            // Keep each positive agent visible if the bar has room for every agent.
-            let boundary = ((levels as u128 * running + total / 2) / total) as usize;
-            let boundary = boundary.clamp(assigned + 1, levels - remaining);
-            stack.extend(std::iter::repeat_n(Some(agent), boundary - assigned));
-            assigned = boundary;
-        }
-        stack
+pub(crate) fn stacked_levels(values: &BTreeMap<Agent, u128>, levels: usize) -> Vec<Option<Agent>> {
+    let stack = stack_levels(values, levels);
+    if levels == 0 || stack.iter().any(Option::is_some) {
+        return stack;
     }
+    let mut active: Vec<_> = values
+        .iter()
+        .filter(|&(_, &value)| value > 0)
+        .map(|(&agent, &value)| (agent, value))
+        .collect();
+    if active.is_empty() {
+        return stack;
+    }
+    // A one-cell bar cannot show every agent; color it with the dominant one.
+    active.sort_by(|left, right| right.1.cmp(&left.1).then(left.0.cmp(&right.0)));
+    active.truncate(levels);
+    let top: BTreeMap<_, _> = active.into_iter().collect();
+    stack_levels(&top, levels)
+}
+
+pub(crate) fn stack_levels(values: &BTreeMap<Agent, u128>, levels: usize) -> Vec<Option<Agent>> {
+    let total: u128 = values.values().sum();
+    if total == 0 || levels == 0 {
+        return Vec::new();
+    }
+    let active = values.values().filter(|&&value| value > 0).count();
+    if levels < active {
+        return vec![None; levels];
+    }
+    let mut stack = Vec::with_capacity(levels);
+    let mut running = 0u128;
+    let mut assigned = 0usize;
+    let mut remaining = active;
+    for (&agent, &value) in values.iter().filter(|&(_, &value)| value > 0) {
+        running += value;
+        remaining -= 1;
+        // Keep each positive agent visible if the bar has room for every agent.
+        let boundary = ((levels as u128 * running + total / 2) / total) as usize;
+        let boundary = boundary.clamp(assigned + 1, levels - remaining);
+        stack.extend(std::iter::repeat_n(Some(agent), boundary - assigned));
+        assigned = boundary;
+    }
+    stack
 }
 
 #[derive(Clone, Copy)]

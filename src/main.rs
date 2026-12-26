@@ -1,6 +1,7 @@
 mod adapters;
 mod chart;
 mod overview;
+mod pager;
 mod progress;
 mod remote;
 mod render;
@@ -30,7 +31,7 @@ struct Cli {
     /// Retained for compatibility; remote reporting is enabled by default.
     #[arg(long, global = true)]
     remote: bool,
-    /// Dashboard period in calendar days ending on --to or today [default: 7] [possible values: 7, 30, 60, 90].
+    /// Report period in calendar days ending on --to or today for overview, chart, models and sessions [default: 7 for overview/chart, 30 for models/sessions] [possible values: 7, 30, 60, 90].
     #[arg(long, global = true, value_parser = chart_days)]
     days: Option<u64>,
     /// Use plain ASCII instead of Unicode.
@@ -58,17 +59,17 @@ enum Command {
     /// Show the usage dashboard (default).
     Overview,
     /// Show token usage by calendar day.
-    Daily(ReportArgs),
+    Daily(CalendarArgs),
     /// Show token usage by ISO week (Monday to Sunday).
-    Weekly(ReportArgs),
+    Weekly(CalendarArgs),
     /// Show token usage by calendar month.
-    Monthly(ReportArgs),
+    Monthly(CalendarArgs),
     /// Show token usage by session.
     #[command(alias = "session")]
-    Sessions(ReportArgs),
+    Sessions(SessionsArgs),
     /// Show token usage by provider and model.
     #[command(alias = "model")]
-    Models(ReportArgs),
+    Models(ModelsArgs),
     /// Show token usage by agent.
     #[command(alias = "agent")]
     Agents(ReportArgs),
@@ -80,6 +81,45 @@ enum Command {
 struct ReportArgs {
     #[arg(long, value_parser = date)]
     from: Option<NaiveDate>,
+}
+
+#[derive(Args)]
+struct CalendarArgs {
+    #[command(flatten)]
+    report: ReportArgs,
+    /// Show per-period token breakdown cards below the chart.
+    #[arg(long, conflicts_with_all = ["json", "table"])]
+    breakdown: bool,
+    /// Show the full calendar table instead of the chart.
+    #[arg(long, conflicts_with = "json")]
+    table: bool,
+    /// Show provider-reported costs below the chart.
+    #[arg(long, conflicts_with = "json")]
+    costs: bool,
+}
+
+#[derive(Args)]
+struct SessionsArgs {
+    #[command(flatten)]
+    report: ReportArgs,
+    /// Show per-session token breakdown cards below the chart.
+    #[arg(long, conflicts_with_all = ["json", "table"])]
+    breakdown: bool,
+    /// Show the full session table instead of the chart.
+    #[arg(long, conflicts_with = "json")]
+    table: bool,
+}
+
+#[derive(Args)]
+struct ModelsArgs {
+    #[command(flatten)]
+    report: ReportArgs,
+    /// Show per-model token breakdown cards below the chart.
+    #[arg(long, conflicts_with = "json")]
+    breakdown: bool,
+    /// Show provider-reported costs below the chart.
+    #[arg(long, conflicts_with = "json")]
+    costs: bool,
 }
 
 #[derive(Args)]
@@ -162,6 +202,13 @@ fn main() -> ExitCode {
     let ascii = cli.ascii;
     let verbose = cli.verbose;
     let mut overview = false;
+    let mut models_breakdown = false;
+    let mut models_costs = false;
+    let mut sessions_breakdown = false;
+    let mut sessions_table = false;
+    let mut calendar_breakdown = false;
+    let mut calendar_table = false;
+    let mut calendar_costs = false;
     let (group, from, chart) = match cli.command.unwrap_or(Command::Overview) {
         command @ (Command::Setup { .. } | Command::Config | Command::Disconnect { .. }) => {
             if cli.local
@@ -196,11 +243,34 @@ fn main() -> ExitCode {
             overview = true;
             (Group::Overview, None, None)
         }
-        Command::Daily(args) => (Group::Daily, args.from, None),
-        Command::Weekly(args) => (Group::Weekly, args.from, None),
-        Command::Monthly(args) => (Group::Monthly, args.from, None),
-        Command::Sessions(args) => (Group::Sessions, args.from, None),
-        Command::Models(args) => (Group::Models, args.from, None),
+        Command::Daily(args) => {
+            calendar_breakdown = args.breakdown;
+            calendar_table = args.table;
+            calendar_costs = args.costs;
+            (Group::Daily, args.report.from, None)
+        }
+        Command::Weekly(args) => {
+            calendar_breakdown = args.breakdown;
+            calendar_table = args.table;
+            calendar_costs = args.costs;
+            (Group::Weekly, args.report.from, None)
+        }
+        Command::Monthly(args) => {
+            calendar_breakdown = args.breakdown;
+            calendar_table = args.table;
+            calendar_costs = args.costs;
+            (Group::Monthly, args.report.from, None)
+        }
+        Command::Sessions(args) => {
+            sessions_breakdown = args.breakdown;
+            sessions_table = args.table;
+            (Group::Sessions, args.report.from, None)
+        }
+        Command::Models(args) => {
+            models_breakdown = args.breakdown;
+            models_costs = args.costs;
+            (Group::Models, args.report.from, None)
+        }
         Command::Agents(args) => (Group::Agents, args.from, None),
         Command::Chart(args) => (Group::Chart, None, Some(args.metric)),
     };
@@ -220,19 +290,36 @@ fn main() -> ExitCode {
         (true, _) => Zone::Utc,
         (false, zone) => zone.unwrap_or_default(),
     };
-    if cli.days.is_some() && !overview && chart.is_none() {
-        eprintln!("--days is only supported for the dashboard and chart.");
+    let models = matches!(group, Group::Models);
+    let sessions = matches!(group, Group::Sessions);
+    let calendar = matches!(group, Group::Daily | Group::Weekly | Group::Monthly);
+    if cli.days.is_some() && !overview && chart.is_none() && !models && !sessions && !calendar {
+        eprintln!(
+            "--days is only supported for the dashboard, chart, models, sessions and calendar reports."
+        );
         return ExitCode::from(2);
     }
-    let days = cli.days.unwrap_or(7) as usize;
+    if (models || sessions || calendar) && from.is_some() && cli.days.is_some() {
+        eprintln!("--from cannot be combined with --days.");
+        return ExitCode::from(2);
+    }
+    let days = cli.days.unwrap_or(if models || sessions || calendar {
+        30
+    } else {
+        7
+    }) as usize;
     let report_range = if overview || (chart.is_some() && !json) {
         days.max(30)
-    } else if chart.is_some() {
-        days
     } else {
-        0
+        days
     };
-    let window = (overview || chart.is_some()).then_some(report_range as u64);
+    let window = if overview || chart.is_some() {
+        Some(report_range as u64)
+    } else if (models || sessions || calendar) && from.is_none() {
+        Some(days as u64)
+    } else {
+        None
+    };
     let from = if let Some(days) = window {
         let end = *to.get_or_insert_with(|| timezone.day(now));
         let Some(start) = end
@@ -296,6 +383,80 @@ fn main() -> ExitCode {
                 coverage,
             )
         }
+    } else if !json && matches!(report.command, Group::Models) {
+        let coverage = report.coverage;
+        (
+            overview::print_models(
+                &report,
+                now,
+                overview::ViewOptions {
+                    ascii,
+                    no_color,
+                    verbose,
+                    breakdown: models_breakdown,
+                    costs: models_costs,
+                },
+                &stdout,
+            ),
+            coverage,
+        )
+    } else if !json && matches!(report.command, Group::Sessions) {
+        let coverage = report.coverage;
+        let result = if sessions_table {
+            let mut buffer = Vec::new();
+            match render::print(&report, false, &mut buffer) {
+                Ok(()) => pager::write(&stdout, &buffer),
+                Err(error) => Err(error),
+            }
+        } else {
+            overview::print_sessions(
+                &report,
+                now,
+                overview::ViewOptions {
+                    ascii,
+                    no_color,
+                    verbose,
+                    breakdown: sessions_breakdown,
+                    costs: false,
+                },
+                &stdout,
+            )
+        };
+        (result, coverage)
+    } else if !json
+        && matches!(
+            report.command,
+            Group::Daily | Group::Weekly | Group::Monthly
+        )
+    {
+        let coverage = report.coverage;
+        let noun = match report.command {
+            Group::Daily => "day",
+            Group::Weekly => "week",
+            _ => "month",
+        };
+        let result = if calendar_table {
+            let mut buffer = Vec::new();
+            match render::print(&report, false, &mut buffer) {
+                Ok(()) => pager::write(&stdout, &buffer),
+                Err(error) => Err(error),
+            }
+        } else {
+            overview::print_calendar(
+                &report,
+                now,
+                overview::ViewOptions {
+                    ascii,
+                    no_color,
+                    verbose,
+                    breakdown: calendar_breakdown,
+                    costs: calendar_costs,
+                },
+                noun,
+                &stdout,
+            )
+        };
+        (result, coverage)
     } else {
         let result = render::print(&report, json, stdout.lock());
         (result, report.coverage)

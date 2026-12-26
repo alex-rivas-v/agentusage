@@ -11,8 +11,8 @@ use chrono::{DateTime, NaiveDate};
 use serde_json::Value;
 
 use super::{
-    CODEX_INTEGRATION, CODEX_PROVIDER, FetchOutcome, QuotaMeter, Request, fallback, new_source,
-    process, remote_status,
+    CODEX_INTEGRATION, CODEX_PROVIDER, FetchOutcome, QuotaMeter, Request, new_source, process,
+    remote_status,
 };
 use crate::{
     report::Group,
@@ -30,14 +30,6 @@ struct RpcOutcome {
 pub(super) fn fetch(request: &Request<'_>) -> FetchOutcome {
     let unsupported =
         matches!(request.group, Group::Sessions | Group::Models) || !request.models.is_empty();
-    if unsupported {
-        return fallback(
-            Agent::Codex,
-            CODEX_PROVIDER,
-            CODEX_INTEGRATION,
-            "remote_unsupported_dimension",
-        );
-    }
     let executable = env::var_os("AGENTUSAGE_CODEX_BIN")
         .or_else(|| env::var_os("CODEX_BIN"))
         .unwrap_or_else(|| OsString::from("codex"));
@@ -59,6 +51,15 @@ pub(super) fn fetch(request: &Request<'_>) -> FetchOutcome {
         }
     }
     source.reasons.extend(quota_reasons.iter().copied());
+
+    if unsupported {
+        source.reasons.insert("remote_unsupported_dimension");
+        return FetchOutcome {
+            source,
+            status: None,
+            records: Vec::new(),
+        };
+    }
 
     let profile = match rpc.usage.and_then(parse_profile) {
         Ok(profile) => profile,

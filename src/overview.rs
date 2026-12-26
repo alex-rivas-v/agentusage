@@ -1,13 +1,16 @@
-use std::io::{self, Write};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::{self, Write},
+};
 
 use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone, Utc};
 use serde::Serialize;
 
 use crate::{
-    chart::{Bucket, History, Metric, Terminal, day_key},
-    remote::RemoteSource,
-    render::digits,
-    report::{AgentDay, Report, Row, Zone},
+    chart::{Bucket, History, Metric, Terminal, day_key, stacked_levels},
+    remote::{RemoteReport, RemoteSource, format_micro_cents_2},
+    render::{coverage_name, digits},
+    report::{AgentDay, Report, Row, RowKey, Zone},
     usage::{Agent, Coverage, Metrics},
 };
 
@@ -243,27 +246,24 @@ impl Overview {
         verbose: bool,
         stdout: &io::Stdout,
     ) -> io::Result<()> {
-        let mut out = stdout.lock();
         if json {
+            let mut out = stdout.lock();
             serde_json::to_writer(&mut out, self)?;
             writeln!(out)?;
+            out.flush()
         } else {
-            self.draw(Terminal::detect(stdout, ascii, no_color), verbose, &mut out)?;
+            let mut buffer = Vec::new();
+            self.draw(
+                Terminal::detect(stdout, ascii, no_color),
+                verbose,
+                &mut buffer,
+            )?;
+            crate::pager::write(stdout, &buffer)
         }
-        out.flush()
     }
 
     fn draw(&self, mut term: Terminal, verbose: bool, mut out: impl Write) -> io::Result<()> {
-        let margin = if term.cols > 80 {
-            2
-        } else {
-            match term.cols {
-                76..=80 => (term.cols - 76) / 2,
-                52.. => 2,
-                _ => 0,
-            }
-        };
-        term.cols -= margin * 2;
+        let margin = inset(&mut term);
         let period = self.period_rows();
         let (from, _) = day_key(&period[0]);
         let (to, open) = day_key(&period[period.len() - 1]);
@@ -282,21 +282,7 @@ impl Overview {
             if term.ascii { "|" } else { "·" },
             timezone_label(self.report.timezone, to, self.now),
         );
-        let mut header = Line::default();
-        if term.cols >= 23 {
-            header.push(ACCENT, if term.ascii { "-=#" } else { "▂▅▇" });
-            header.push("", "  ");
-        }
-        header.push("1;38;2;255;255;255", "AgentUsage");
-        header.push(MUTED, concat!(" v", env!("CARGO_PKG_VERSION")));
-        if header.width() + 2 + display_width(&dates) <= term.cols {
-            header.pad(term.cols - display_width(&dates));
-            header.push(MUTED, dates);
-            header.print(term, margin, &mut out)?;
-        } else {
-            header.print(term, margin, &mut out)?;
-            Line::new(MUTED, dates).print(term, margin, &mut out)?;
-        }
+        print_header(term, margin, &dates, &mut out)?;
         writeln!(out)?;
 
         let mut headline = Line::new(ACCENT, abbreviated(self.period.total));
@@ -380,7 +366,13 @@ impl Overview {
         for row in lines {
             row.print(term, margin, &mut out)?;
         }
-        self.quota_section(term, margin, &mut out)?;
+        quota_section(
+            self.report.remote.as_ref(),
+            self.now,
+            term,
+            margin,
+            &mut out,
+        )?;
         if verbose {
             self.coverage_details(term, margin, &mut out)?;
         } else {
@@ -519,116 +511,6 @@ impl Overview {
         lines
     }
 
-    fn quota_section(&self, term: Terminal, margin: usize, mut out: impl Write) -> io::Result<()> {
-        writeln!(out)?;
-        let Some(remote) = &self.report.remote else {
-            let sep = if term.ascii { " | " } else { " · " };
-            Line::new(MUTED, "Subscription quota").print(term, margin, &mut out)?;
-            Line::new(MUTED, format!("unavailable{sep}local mode"))
-                .print(term, margin, &mut out)?;
-            return Ok(());
-        };
-        if remote.sources.is_empty() {
-            Line::new(MUTED, "Subscription quota  unavailable").print(term, margin, &mut out)?;
-            return Ok(());
-        }
-        Line::new(BOLD, "Subscription quota").print(term, margin, &mut out)?;
-        let bar_width = if term.cols >= 64 {
-            12
-        } else if term.cols >= 42 {
-            8
-        } else {
-            4
-        };
-        for source in &remote.sources {
-            self.quota_source(term, margin, source, bar_width, &mut out)?;
-            if source.agent == Agent::OpenCode && source.reasons.contains("usage_key_missing") {
-                Line::new(
-                    MUTED,
-                    "  Enable global OpenCode usage: agentusage setup opencode",
-                )
-                .print(term, margin, &mut out)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn quota_source(
-        &self,
-        term: Terminal,
-        margin: usize,
-        source: &RemoteSource,
-        bar_width: usize,
-        mut out: impl Write,
-    ) -> io::Result<()> {
-        let sep = if term.ascii { " | " } else { " · " };
-        let mut header = Line::default();
-        header.push(BOLD, format!("  {}", provider_name(source.agent)));
-        if source.fallback {
-            header.push(MUTED, "  local fallback");
-            if source.quota.is_empty() {
-                header.push(AMBER, format!("{sep}quota unavailable"));
-            } else {
-                header.push(MUTED, format!("{sep}quota remote"));
-            }
-        } else {
-            header.push(MUTED, format!("  remote{sep}{}", source.remote_scope));
-            if source.quota.is_empty() {
-                header.push(AMBER, format!("{sep}quota unavailable"));
-            } else if source.quota_coverage != Coverage::Complete {
-                header.push(AMBER, format!("{sep}quota partial"));
-            }
-        }
-        header.print(term, margin, &mut out)?;
-        if source.quota.is_empty() {
-            return Ok(());
-        }
-        for meter in source.quota.iter().take(6) {
-            let mut line = Line::default();
-            line.push(MUTED, format!("    {:<8}", meter.label));
-            let remaining = meter
-                .remaining_percent
-                .or_else(|| meter.used_percent.map(|used| 100.0 - used));
-            match remaining {
-                Some(percent) if percent.is_finite() => {
-                    let percent = percent.clamp(0.0, 100.0);
-                    let filled = ((percent / 100.0) * bar_width as f64).round() as usize;
-                    let filled = filled.min(bar_width);
-                    let full = if term.ascii { '#' } else { '█' };
-                    let empty = if term.ascii { '-' } else { '░' };
-                    line.push(MUTED, "[");
-                    line.push(ACCENT, full.to_string().repeat(filled));
-                    line.push(
-                        MUTED,
-                        format!("{}] ", empty.to_string().repeat(bar_width - filled)),
-                    );
-                    line.push(INK, format!("{}% left", percent_text(percent)));
-                }
-                _ => {
-                    line.push(MUTED, "[");
-                    line.push(
-                        MUTED,
-                        (if term.ascii { '-' } else { '░' })
-                            .to_string()
-                            .repeat(bar_width),
-                    );
-                    line.push(MUTED, "] n/a left");
-                }
-            }
-            line.push(
-                MUTED,
-                format!("  resets {}", reset_countdown(meter.resets_at, self.now)),
-            );
-            if let Some(status) = meter.status.as_deref()
-                && status != "ok"
-            {
-                line.push(AMBER, format!("{sep}{status}"));
-            }
-            line.print(term, margin, &mut out)?;
-        }
-        Ok(())
-    }
-
     fn coverage_summary(
         &self,
         term: Terminal,
@@ -677,105 +559,1329 @@ impl Overview {
         mut out: impl Write,
     ) -> io::Result<()> {
         self.coverage_summary(term, margin, &mut out)?;
-        if self.report.remote.is_none()
-            && self.report.sources.iter().all(|s| s.reasons.is_empty())
-            && self.report.unattributed.is_empty()
-        {
-            return Ok(());
+        report_details(&self.report, term, margin, &mut out)
+    }
+}
+
+fn report_details(
+    report: &Report,
+    term: Terminal,
+    margin: usize,
+    mut out: impl Write,
+) -> io::Result<()> {
+    if report.remote.is_none()
+        && report.sources.iter().all(|s| s.reasons.is_empty())
+        && report.unattributed.is_empty()
+    {
+        return Ok(());
+    }
+    if !report.unattributed.is_empty() {
+        writeln!(
+            out,
+            "{}Unattributed usage (whole scan, excluded from grouped totals)",
+            " ".repeat(margin)
+        )?;
+        for item in &report.unattributed {
+            let mut line = Line::new(MUTED, format!("  {} ", item.agent.name()));
+            line.push(
+                INK,
+                format!("{} tokens", abbreviated(item.metrics.total.map(u128::from))),
+            );
+            line.print(term, margin, &mut out)?;
         }
-        if !self.report.unattributed.is_empty() {
-            writeln!(
-                out,
-                "{}Unattributed usage (whole scan, excluded from grouped totals)",
-                " ".repeat(margin)
-            )?;
-            for item in &self.report.unattributed {
-                let mut line = Line::new(MUTED, format!("  {} ", item.agent.name()));
+    }
+    for source in &report.sources {
+        let notes: Vec<_> = source
+            .reasons
+            .iter()
+            .filter_map(|&reason| match reason {
+                "session_residual" => None,
+                "counter_mismatch" => Some("counters do not reconcile"),
+                "identity_conflict" => Some("conflicting record identities"),
+                "incomplete_record" => Some("incomplete records"),
+                "invalid_record" => Some("invalid records"),
+                "invalid_label" => Some("invalid metadata labels"),
+                "missing_identity" => Some("missing record identity"),
+                "missing_time" => Some("missing or invalid timestamps"),
+                "read_error" => Some("some records could not be read"),
+                "no_records" => Some("no readable usage records"),
+                "unsafe_sqlite" => Some("a safe SQLite snapshot was unavailable"),
+                "unsupported_schema" => Some("unrecognized record format"),
+                "unsupported_source" => Some("source format unavailable"),
+                "remote_unsupported_dimension" => Some("remote dimension unavailable"),
+                "remote_unsupported_range" => Some("remote history range unavailable"),
+                "remote_unavailable" => Some("remote service unavailable"),
+                "remote_timeout" => Some("remote request timed out"),
+                "remote_malformed" => Some("remote response was invalid"),
+                "remote_partial" => Some("remote fields were incomplete"),
+                "remote_unsupported" => Some("remote endpoint unsupported"),
+                "auth_failed" => Some("authentication failed"),
+                "missing_credentials" => Some("remote credentials are missing"),
+                "invalid_credentials" => Some("remote credentials were rejected"),
+                "credential_storage_error" => Some("stored credentials could not be read"),
+                "local_fallback" => Some("local fallback used"),
+                _ => Some("some records could not be verified"),
+            })
+            .collect();
+        if !notes.is_empty() {
+            Line::new(
+                MUTED,
+                format!("{}: {}.", agent_name(source.agent), notes.join(", ")),
+            )
+            .print(term, margin, &mut out)?;
+        }
+        let mut residuals = report
+            .unattributed
+            .iter()
+            .filter(|item| item.agent == source.agent)
+            .map(|item| item.metrics.total)
+            .peekable();
+        if residuals.peek().is_some() {
+            Line::new(
+                MUTED,
+                format!(
+                    "{}: {} unattributed tokens across the scan (excluded from daily totals).",
+                    agent_name(source.agent),
+                    abbreviated(sum(residuals))
+                ),
+            )
+            .print(term, margin, &mut out)?;
+        }
+    }
+    if let Some(remote) = &report.remote {
+        for source in &remote.sources {
+            if source.reasons.is_empty() {
+                continue;
+            }
+            let reasons: Vec<_> = source.reasons.iter().copied().collect();
+            Line::new(
+                MUTED,
+                format!(
+                    "{} remote: {}.",
+                    provider_name(source.agent),
+                    reasons.join(", ")
+                ),
+            )
+            .print(term, margin, &mut out)?;
+        }
+    }
+    Ok(())
+}
+
+fn quota_section(
+    remote: Option<&RemoteReport>,
+    now: DateTime<Utc>,
+    term: Terminal,
+    margin: usize,
+    mut out: impl Write,
+) -> io::Result<()> {
+    writeln!(out)?;
+    let Some(remote) = remote else {
+        let sep = if term.ascii { " | " } else { " · " };
+        Line::new(MUTED, "Subscription quota").print(term, margin, &mut out)?;
+        Line::new(MUTED, format!("unavailable{sep}local mode")).print(term, margin, &mut out)?;
+        return Ok(());
+    };
+    if remote.sources.is_empty() {
+        Line::new(MUTED, "Subscription quota  unavailable").print(term, margin, &mut out)?;
+        return Ok(());
+    }
+    Line::new(BOLD, "Subscription quota").print(term, margin, &mut out)?;
+    let bar_width = if term.cols >= 64 {
+        12
+    } else if term.cols >= 42 {
+        8
+    } else {
+        4
+    };
+    for source in &remote.sources {
+        quota_source(now, term, margin, source, bar_width, &mut out)?;
+        if source.agent == Agent::OpenCode && source.reasons.contains("usage_key_missing") {
+            Line::new(
+                MUTED,
+                "  Enable global OpenCode usage: agentusage setup opencode",
+            )
+            .print(term, margin, &mut out)?;
+        }
+    }
+    Ok(())
+}
+
+fn quota_source(
+    now: DateTime<Utc>,
+    term: Terminal,
+    margin: usize,
+    source: &RemoteSource,
+    bar_width: usize,
+    mut out: impl Write,
+) -> io::Result<()> {
+    let sep = if term.ascii { " | " } else { " · " };
+    let (glyph, color, bold) = agent_visual(term, source.agent);
+    let mut header = Line::default();
+    header.push(bold, format!("  {glyph} {}", provider_name(source.agent)));
+    if source.fallback {
+        header.push(MUTED, "  local fallback");
+        if source.quota.is_empty() {
+            header.push(AMBER, format!("{sep}quota unavailable"));
+        } else {
+            header.push(MUTED, format!("{sep}quota remote"));
+        }
+    } else {
+        header.push(MUTED, format!("  remote{sep}{}", source.remote_scope));
+        if source.quota.is_empty() {
+            header.push(AMBER, format!("{sep}quota unavailable"));
+        } else if source.quota_coverage != Coverage::Complete {
+            header.push(AMBER, format!("{sep}quota partial"));
+        }
+    }
+    header.print(term, margin, &mut out)?;
+    if source.quota.is_empty() {
+        return Ok(());
+    }
+    for meter in source.quota.iter().take(6) {
+        let mut line = Line::default();
+        line.push(MUTED, format!("    {:<8}", meter.label));
+        let remaining = meter
+            .remaining_percent
+            .or_else(|| meter.used_percent.map(|used| 100.0 - used));
+        match remaining {
+            Some(percent) if percent.is_finite() => {
+                let percent = percent.clamp(0.0, 100.0);
+                let filled = ((percent / 100.0) * bar_width as f64).round() as usize;
+                let filled = filled.min(bar_width);
+                let full = if term.ascii { '#' } else { '█' };
+                let empty = if term.ascii { '-' } else { '░' };
+                line.push(MUTED, "[");
+                line.push(color, full.to_string().repeat(filled));
                 line.push(
-                    INK,
-                    format!("{} tokens", abbreviated(item.metrics.total.map(u128::from))),
+                    MUTED,
+                    format!("{}] ", empty.to_string().repeat(bar_width - filled)),
                 );
+                line.push(INK, format!("{}% left", percent_text(percent)));
+            }
+            _ => {
+                line.push(MUTED, "[");
+                line.push(
+                    MUTED,
+                    (if term.ascii { '-' } else { '░' })
+                        .to_string()
+                        .repeat(bar_width),
+                );
+                line.push(MUTED, "] n/a left");
+            }
+        }
+        line.push(
+            MUTED,
+            format!("  resets {}", reset_countdown(meter.resets_at, now)),
+        );
+        if let Some(status) = meter.status.as_deref()
+            && status != "ok"
+        {
+            line.push(AMBER, format!("{sep}{status}"));
+        }
+        line.print(term, margin, &mut out)?;
+    }
+    Ok(())
+}
+
+fn inset(term: &mut Terminal) -> usize {
+    let margin = if term.cols > 80 {
+        2
+    } else {
+        match term.cols {
+            76..=80 => (term.cols - 76) / 2,
+            52.. => 2,
+            _ => 0,
+        }
+    };
+    term.cols -= margin * 2;
+    margin
+}
+
+fn print_header(
+    term: Terminal,
+    margin: usize,
+    suffix: &str,
+    mut out: impl Write,
+) -> io::Result<()> {
+    let mut header = Line::default();
+    if term.cols >= 23 {
+        header.push(ACCENT, if term.ascii { "-=#" } else { "▂▅▇" });
+        header.push("", "  ");
+    }
+    header.push("1;38;2;255;255;255", "AgentUsage");
+    header.push(MUTED, concat!(" v", env!("CARGO_PKG_VERSION")));
+    if header.width() + 2 + display_width(suffix) <= term.cols {
+        header.pad(term.cols - display_width(suffix));
+        header.push(MUTED, suffix);
+        header.print(term, margin, &mut out)?;
+    } else {
+        header.print(term, margin, &mut out)?;
+        Line::new(MUTED, suffix).print(term, margin, &mut out)?;
+    }
+    Ok(())
+}
+
+const MODEL_STYLES: [(&str, &str); 4] = [
+    (MINT, ACCENT),
+    (LAVENDER, "1;38;2;186;166;255"),
+    (BLUE, "1;38;2;135;196;255"),
+    (AMBER, "1;38;2;255;202;120"),
+];
+
+fn model_label(row: &Row) -> String {
+    match &row.key {
+        RowKey::Model { provider, model } => format!(
+            "{} / {}",
+            provider.as_deref().unwrap_or("(unknown)"),
+            model.as_deref().unwrap_or("(unknown)")
+        ),
+        _ => unreachable!("models view with non-model row"),
+    }
+}
+
+fn fit_label(text: &str, max: usize) -> String {
+    if display_width(text) <= max {
+        return text.to_owned();
+    }
+    let mut out = String::new();
+    let mut width = 0;
+    for c in text.chars() {
+        let w = char_width(c);
+        if width + w + 3 > max {
+            break;
+        }
+        out.push(c);
+        width += w;
+    }
+    out.push_str("...");
+    out
+}
+
+fn model_date_range(report: &Report, ascii: bool) -> String {
+    let dash = if ascii { "-" } else { "–" };
+    match (report.from, report.to) {
+        (Some(from), Some(to)) if from == to => from.format("%d %b %Y").to_string(),
+        (Some(from), Some(to)) if from.year() == to.year() && from.month() == to.month() => {
+            format!("{}{}{}", from.format("%d"), dash, to.format("%d %b %Y"))
+        }
+        (Some(from), Some(to)) if from.year() == to.year() => {
+            format!("{}{}{}", from.format("%d %b"), dash, to.format("%d %b %Y"))
+        }
+        (Some(from), Some(to)) => format!(
+            "{}{}{}",
+            from.format("%d %b %Y"),
+            dash,
+            to.format("%d %b %Y")
+        ),
+        (Some(from), None) => format!("from {}", from.format("%d %b %Y")),
+        (None, Some(to)) => format!("to {}", to.format("%d %b %Y")),
+        (None, None) => "no dated records".into(),
+    }
+}
+
+const MAX_SESSION_BARS: usize = 20;
+
+fn session_label(row: &Row) -> String {
+    match &row.key {
+        RowKey::Session { agent, session } => format!("{} {session}", agent.name()),
+        _ => unreachable!("session view with non-session row"),
+    }
+}
+
+fn agent_palette(agent: Agent) -> (&'static str, &'static str) {
+    match agent {
+        Agent::Codex => (MINT, ACCENT),
+        Agent::OpenCode => (LAVENDER, "1;38;2;186;166;255"),
+        Agent::ClaudeCode => (BLUE, "1;38;2;135;196;255"),
+    }
+}
+
+struct CategoryEntry {
+    label: String,
+    row_index: usize,
+    plain: &'static str,
+    bold: &'static str,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct ViewOptions {
+    pub ascii: bool,
+    pub no_color: bool,
+    pub verbose: bool,
+    pub breakdown: bool,
+    pub costs: bool,
+}
+
+pub fn print_models(
+    report: &Report,
+    now: DateTime<Utc>,
+    options: ViewOptions,
+    stdout: &io::Stdout,
+) -> io::Result<()> {
+    let term = Terminal::detect(stdout, options.ascii, options.no_color);
+    let entries = model_entries(&report.rows);
+    let mut buffer = Vec::new();
+    draw_categories(
+        report,
+        now,
+        term,
+        options,
+        CategorySpec {
+            noun: "model",
+            entries: &entries,
+            note: None,
+            chart_tail: false,
+            stack_agents: false,
+        },
+        &mut buffer,
+    )?;
+    crate::pager::write(stdout, &buffer)
+}
+
+pub fn print_sessions(
+    report: &Report,
+    now: DateTime<Utc>,
+    options: ViewOptions,
+    stdout: &io::Stdout,
+) -> io::Result<()> {
+    let term = Terminal::detect(stdout, options.ascii, options.no_color);
+    let entries = session_entries(&report.rows);
+    let hidden = report.rows.len().saturating_sub(entries.len());
+    let note = (hidden > 0).then(|| {
+        format!(
+            "Showing latest {} of {} sessions; use --table for all.",
+            entries.len(),
+            report.rows.len()
+        )
+    });
+    let mut buffer = Vec::new();
+    draw_categories(
+        report,
+        now,
+        term,
+        options,
+        CategorySpec {
+            noun: "session",
+            entries: &entries,
+            note: note.as_deref(),
+            chart_tail: false,
+            stack_agents: false,
+        },
+        &mut buffer,
+    )?;
+    crate::pager::write(stdout, &buffer)
+}
+
+fn calendar_label(row: &Row, noun: &str) -> String {
+    match &row.key {
+        RowKey::Calendar { from, to, .. } => match noun {
+            "day" => from.to_string(),
+            "week" => format!("{from} to {to}"),
+            _ => from.format("%Y-%m").to_string(),
+        },
+        _ => unreachable!("calendar view with non-calendar row"),
+    }
+}
+
+fn calendar_entries(rows: &[Row], noun: &str) -> Vec<CategoryEntry> {
+    rows.iter()
+        .enumerate()
+        .map(|(index, row)| CategoryEntry {
+            label: calendar_label(row, noun),
+            row_index: index,
+            plain: INK,
+            bold: BOLD,
+        })
+        .collect()
+}
+
+pub fn print_calendar(
+    report: &Report,
+    now: DateTime<Utc>,
+    options: ViewOptions,
+    noun: &str,
+    stdout: &io::Stdout,
+) -> io::Result<()> {
+    let term = Terminal::detect(stdout, options.ascii, options.no_color);
+    let entries = calendar_entries(&report.rows, noun);
+    let mut buffer = Vec::new();
+    draw_categories(
+        report,
+        now,
+        term,
+        options,
+        CategorySpec {
+            noun,
+            entries: &entries,
+            note: None,
+            chart_tail: true,
+            stack_agents: true,
+        },
+        &mut buffer,
+    )?;
+    crate::pager::write(stdout, &buffer)
+}
+
+fn model_entries(rows: &[Row]) -> Vec<CategoryEntry> {
+    let mut order: Vec<_> = (0..rows.len()).collect();
+    order.sort_by_key(|&index| {
+        let total = rows[index].metrics.total;
+        (
+            total.is_none(),
+            std::cmp::Reverse(total.unwrap_or(0)),
+            index,
+        )
+    });
+    order
+        .into_iter()
+        .enumerate()
+        .map(|(rank, index)| {
+            let (plain, bold) = MODEL_STYLES[rank % MODEL_STYLES.len()];
+            CategoryEntry {
+                label: model_label(&rows[index]),
+                row_index: index,
+                plain,
+                bold,
+            }
+        })
+        .collect()
+}
+
+fn session_entries(rows: &[Row]) -> Vec<CategoryEntry> {
+    let mut order: Vec<_> = (0..rows.len()).collect();
+    order.sort_by(|&a, &b| rows[b].latest.cmp(&rows[a].latest).then(a.cmp(&b)));
+    order.truncate(MAX_SESSION_BARS);
+    order
+        .into_iter()
+        .map(|index| {
+            let row = &rows[index];
+            let (plain, bold) = match &row.key {
+                RowKey::Session { agent, .. } => agent_palette(*agent),
+                _ => unreachable!("session view with non-session row"),
+            };
+            CategoryEntry {
+                label: session_label(row),
+                row_index: index,
+                plain,
+                bold,
+            }
+        })
+        .collect()
+}
+
+fn plural(noun: &str, count: usize) -> String {
+    if count == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{count} {noun}s")
+    }
+}
+
+struct CategorySpec<'a> {
+    noun: &'a str,
+    entries: &'a [CategoryEntry],
+    note: Option<&'a str>,
+    chart_tail: bool,
+    stack_agents: bool,
+}
+
+#[derive(Clone, Copy)]
+struct BarOptions {
+    root_scale: bool,
+    chart_tail: bool,
+    stack_agents: bool,
+}
+
+fn draw_categories(
+    report: &Report,
+    now: DateTime<Utc>,
+    mut term: Terminal,
+    options: ViewOptions,
+    spec: CategorySpec<'_>,
+    mut out: impl Write,
+) -> io::Result<()> {
+    let CategorySpec {
+        noun,
+        entries,
+        note,
+        chart_tail,
+        stack_agents,
+    } = spec;
+    let margin = inset(&mut term);
+    let end = report
+        .to
+        .or(report.from)
+        .unwrap_or_else(|| report.timezone.day(now));
+    let suffix = format!(
+        "{}  {}  {}",
+        model_date_range(report, term.ascii),
+        if term.ascii { "|" } else { "·" },
+        timezone_label(report.timezone, end, now)
+    );
+    print_header(term, margin, &suffix, &mut out)?;
+    writeln!(out)?;
+
+    let rows = &report.rows;
+    let total = rows
+        .iter()
+        .filter_map(|row| row.metrics.total)
+        .fold(None::<u128>, |sum, value| {
+            Some(sum.unwrap_or(0) + u128::from(value))
+        });
+    let mut headline = Line::new(ACCENT, abbreviated(total));
+    if total.is_some() {
+        headline.partial(report.coverage);
+    }
+    headline.push(BOLD, " tokens");
+    headline.push(MUTED, format!("  /  {}", plural(noun, rows.len())));
+    headline.print(term, margin, &mut out)?;
+
+    if rows.is_empty() {
+        writeln!(out)?;
+        Line::new(MUTED, format!("  No {noun} usage in the selected records."))
+            .print(term, margin, &mut out)?;
+    } else {
+        writeln!(out)?;
+        let root_scale = category_root_scale(rows, entries);
+        let mut title = Line::new(BOLD, "Token share");
+        title.push(MUTED, format!("  /  {}", plural(noun, entries.len())));
+        if root_scale {
+            title.push(MUTED, "  /  cube-root scale");
+        }
+        title.print(term, margin, &mut out)?;
+
+        category_bars(
+            rows,
+            entries,
+            term,
+            margin,
+            BarOptions {
+                root_scale,
+                chart_tail,
+                stack_agents,
+            },
+            &mut out,
+        )?;
+        if stack_agents {
+            let mut agents = BTreeSet::new();
+            for entry in entries {
+                if let Some(breakdown) = rows[entry.row_index].agent_breakdown.as_deref() {
+                    for agent in breakdown {
+                        if agent.metrics.total.is_some_and(|total| total > 0) {
+                            agents.insert(agent.agent);
+                        }
+                    }
+                }
+            }
+            if !agents.is_empty() {
+                let mut line = Line::new(MUTED, "  Agents");
+                for agent in agents {
+                    let (glyph, color, bold) = agent_visual(term, agent);
+                    line.push("", "  ");
+                    line.push(color, glyph);
+                    line.push(bold, format!(" {}", agent_name(agent)));
+                }
                 line.print(term, margin, &mut out)?;
             }
         }
-        for source in &self.report.sources {
-            let notes: Vec<_> = source
-                .reasons
-                .iter()
-                .filter_map(|&reason| match reason {
-                    "session_residual" => None,
-                    "counter_mismatch" => Some("counters do not reconcile"),
-                    "identity_conflict" => Some("conflicting record identities"),
-                    "incomplete_record" => Some("incomplete records"),
-                    "invalid_record" => Some("invalid records"),
-                    "invalid_label" => Some("invalid metadata labels"),
-                    "missing_identity" => Some("missing record identity"),
-                    "missing_time" => Some("missing or invalid timestamps"),
-                    "read_error" => Some("some records could not be read"),
-                    "no_records" => Some("no readable usage records"),
-                    "unsafe_sqlite" => Some("a safe SQLite snapshot was unavailable"),
-                    "unsupported_schema" => Some("unrecognized record format"),
-                    "unsupported_source" => Some("source format unavailable"),
-                    "remote_unsupported_dimension" => Some("remote dimension unavailable"),
-                    "remote_unsupported_range" => Some("remote history range unavailable"),
-                    "remote_unavailable" => Some("remote service unavailable"),
-                    "remote_timeout" => Some("remote request timed out"),
-                    "remote_malformed" => Some("remote response was invalid"),
-                    "remote_partial" => Some("remote fields were incomplete"),
-                    "remote_unsupported" => Some("remote endpoint unsupported"),
-                    "auth_failed" => Some("authentication failed"),
-                    "missing_credentials" => Some("remote credentials are missing"),
-                    "invalid_credentials" => Some("remote credentials were rejected"),
-                    "credential_storage_error" => Some("stored credentials could not be read"),
-                    "local_fallback" => Some("local fallback used"),
-                    _ => Some("some records could not be verified"),
-                })
-                .collect();
-            if !notes.is_empty() {
-                Line::new(
+
+        let value_width = entries
+            .iter()
+            .map(|entry| {
+                display_width(&abbreviated(
+                    rows[entry.row_index].metrics.total.map(u128::from),
+                ))
+            })
+            .max()
+            .unwrap_or(1);
+        let shares: Vec<_> = entries
+            .iter()
+            .map(|entry| {
+                total
+                    .filter(|&total| total > 0)
+                    .zip(rows[entry.row_index].metrics.total)
+                    .map(|(total, used)| percent(u128::from(used), total))
+            })
+            .collect();
+        let share_width = shares
+            .iter()
+            .filter_map(|share| share.as_ref())
+            .map(|share| share.len())
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let longest = entries
+            .iter()
+            .map(|entry| display_width(&entry.label))
+            .max()
+            .unwrap_or(0);
+        let gap = 2;
+        let mut columns = (term.cols / 24).clamp(1, 3).min(entries.len().max(1));
+        let cell_width;
+        let legend;
+        loop {
+            let width = (term.cols.saturating_sub(gap * (columns - 1)) / columns).max(1);
+            let mut capacity = usize::MAX;
+            let mut lines = Vec::with_capacity(entries.len());
+            for (rank, entry) in entries.iter().enumerate() {
+                let row = &rows[entry.row_index];
+                let glyph = if term.ascii { "*" } else { "■" };
+                let mark_width = if row.coverage == Coverage::Complete {
+                    0
+                } else {
+                    2
+                };
+                let content_width = width.saturating_sub(mark_width).max(1);
+                let target = content_width.saturating_sub(share_width + 2 + value_width);
+                let label_max = target.saturating_sub(3).max(1);
+                capacity = capacity.min(label_max);
+                let value = abbreviated(row.metrics.total.map(u128::from));
+                let mut line = Line::new(
+                    entry.bold,
+                    format!("{glyph} {}", fit_label(&entry.label, label_max)),
+                );
+                line.pad(target);
+                line.push(
+                    if row.metrics.total.is_some() {
+                        INK
+                    } else {
+                        MUTED
+                    },
+                    format!("{value:>value_width$}"),
+                );
+                line.push("", "  ");
+                line.push(
                     MUTED,
-                    format!("{}: {}.", agent_name(source.agent), notes.join(", ")),
-                )
-                .print(term, margin, &mut out)?;
+                    format!("{:>share_width$}", shares[rank].as_deref().unwrap_or("-")),
+                );
+                model_coverage_mark(&mut line, row.coverage);
+                lines.push(line);
             }
-            let mut residuals = self
-                .report
-                .unattributed
-                .iter()
-                .filter(|item| item.agent == source.agent)
-                .map(|item| item.metrics.total)
-                .peekable();
-            if residuals.peek().is_some() {
-                Line::new(
-                    MUTED,
-                    format!(
-                        "{}: {} unattributed tokens across the scan (excluded from daily totals).",
-                        agent_name(source.agent),
-                        abbreviated(sum(residuals))
-                    ),
-                )
-                .print(term, margin, &mut out)?;
+            let label_ok = capacity >= longest.min(16);
+            if columns == 1 || (label_ok && lines.iter().all(|line| line.width() <= width)) {
+                cell_width = width;
+                legend = lines;
+                break;
             }
+            columns -= 1;
         }
-        if let Some(remote) = &self.report.remote {
-            for source in &remote.sources {
-                if source.reasons.is_empty() {
-                    continue;
+        for chunk in legend.chunks(columns) {
+            let mut combined = Line::default();
+            for (col, line) in chunk.iter().enumerate() {
+                let start = col * (cell_width + gap);
+                combined
+                    .0
+                    .extend(line.0.iter().map(|(style, text)| (*style, text.clone())));
+                if col + 1 < chunk.len() {
+                    combined.pad(start + cell_width + gap);
                 }
-                let reasons: Vec<_> = source.reasons.iter().copied().collect();
-                Line::new(
-                    MUTED,
-                    format!(
-                        "{} remote: {}.",
-                        provider_name(source.agent),
-                        reasons.join(", ")
-                    ),
-                )
-                .print(term, margin, &mut out)?;
+            }
+            combined.print(term, margin, &mut out)?;
+        }
+        if let Some(note) = note {
+            Line::new(MUTED, format!("  {note}")).print(term, margin, &mut out)?;
+        }
+
+        if options.breakdown {
+            writeln!(out)?;
+            let mut breakdown = Line::new(BOLD, "Breakdown");
+            breakdown.push(MUTED, format!("  /  {}", plural(noun, entries.len())));
+            breakdown.print(term, margin, &mut out)?;
+            let mut columns = (term.cols / 24).clamp(1, 3).min(entries.len().max(1));
+            let card_width;
+            let cards;
+            loop {
+                let width = (term.cols.saturating_sub(gap * (columns - 1)) / columns).max(1);
+                let built = entries
+                    .iter()
+                    .map(|entry| {
+                        build_breakdown_card(
+                            &entry.label,
+                            &rows[entry.row_index],
+                            entry.bold,
+                            term.ascii,
+                            width,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                if columns == 1
+                    || built
+                        .iter()
+                        .all(|card| card.iter().all(|line| line.width() <= width))
+                {
+                    card_width = width;
+                    cards = built;
+                    break;
+                }
+                columns -= 1;
+            }
+            for (row_index, chunk) in cards.chunks(columns).enumerate() {
+                if row_index > 0 {
+                    writeln!(out)?;
+                }
+                let height = chunk.iter().map(Vec::len).max().unwrap_or(0);
+                for line_index in 0..height {
+                    let mut combined = Line::default();
+                    for (col, card) in chunk.iter().enumerate() {
+                        let start = col * (card_width + gap);
+                        if let Some(line) = card.get(line_index) {
+                            combined
+                                .0
+                                .extend(line.0.iter().map(|(style, text)| (*style, text.clone())));
+                        }
+                        if col + 1 < chunk.len() {
+                            combined.pad(start + card_width + gap);
+                        }
+                    }
+                    combined.print(term, margin, &mut out)?;
+                }
             }
         }
-        Ok(())
     }
+
+    if options.costs {
+        reported_costs(report, term, margin, &mut out)?;
+    }
+    quota_section(report.remote.as_ref(), now, term, margin, &mut out)?;
+    coverage_summary(report, term, margin, noun, &mut out)?;
+    if options.verbose {
+        for source in &report.sources {
+            Line::new(
+                MUTED,
+                format!(
+                    "{} scan ({}, {} duplicate, {} invalid, {} excluded)",
+                    agent_name(source.agent),
+                    coverage_name(source.coverage),
+                    digits(u128::from(source.duplicates)),
+                    digits(u128::from(source.invalid)),
+                    digits(u128::from(source.excluded)),
+                ),
+            )
+            .print(term, margin, &mut out)?;
+        }
+        if let Some(remote) = &report.remote {
+            for source in &remote.sources {
+                if let Some(lifetime) = source.lifetime_tokens {
+                    Line::new(
+                        MUTED,
+                        format!(
+                            "{} lifetime {} tokens",
+                            provider_name(source.agent),
+                            digits(u128::from(lifetime))
+                        ),
+                    )
+                    .print(term, margin, &mut out)?;
+                }
+            }
+        }
+        report_details(report, term, margin, &mut out)?;
+    }
+    if let Some(note) = report.calendar_note() {
+        writeln!(out)?;
+        Line::new(MUTED, note).print(term, margin, &mut out)?;
+    }
+    Ok(())
+}
+
+fn model_coverage_mark(line: &mut Line, coverage: Coverage) {
+    match coverage {
+        Coverage::Complete => {}
+        Coverage::Partial => line.push(AMBER, " ~"),
+        Coverage::Unavailable => line.push(AMBER, " ?"),
+    }
+}
+
+fn category_root_scale(rows: &[Row], entries: &[CategoryEntry]) -> bool {
+    let mut peak = 0u64;
+    let mut smallest = u64::MAX;
+    for entry in entries {
+        if let Some(total) = rows[entry.row_index]
+            .metrics
+            .total
+            .filter(|&total| total > 0)
+        {
+            peak = peak.max(total);
+            smallest = smallest.min(total);
+        }
+    }
+    peak > 0 && smallest != u64::MAX && peak / smallest >= 16
+}
+
+fn category_bars(
+    rows: &[Row],
+    entries: &[CategoryEntry],
+    term: Terminal,
+    margin: usize,
+    options: BarOptions,
+    mut out: impl Write,
+) -> io::Result<()> {
+    let BarOptions {
+        root_scale,
+        chart_tail,
+        stack_agents,
+    } = options;
+    let peak = entries
+        .iter()
+        .filter_map(|entry| rows[entry.row_index].metrics.total)
+        .max()
+        .unwrap_or(0);
+    if peak == 0 {
+        return Ok(());
+    }
+    let height = 10usize;
+    let axis = if term.cols < 48 { 4 } else { 5 };
+    let plot_width = term.cols.saturating_sub(axis + 2).max(1);
+    let count = entries.len();
+    let shown = count.min(plot_width);
+    let shown_entries = if chart_tail {
+        &entries[count - shown..]
+    } else {
+        &entries[..shown]
+    };
+    let slot = (plot_width / shown.max(1)).max(1);
+    let bar = if slot == 1 {
+        1
+    } else {
+        (slot * 3 / 4).clamp(1, 12)
+    };
+    let used = slot * shown;
+    let plot_start = (plot_width - used) / 2;
+    let heights: Vec<_> = shown_entries
+        .iter()
+        .map(|entry| {
+            let Some(total) = rows[entry.row_index].metrics.total else {
+                return (0, 0);
+            };
+            if total == 0 {
+                return (0, 0);
+            }
+            let units = if root_scale {
+                if total == peak {
+                    height as u128 * 8
+                } else {
+                    let ratio = (total as f64 / peak as f64).cbrt();
+                    ((ratio * height as f64 * 8.0).round() as u128).max(1)
+                }
+            } else {
+                ((u128::from(total) * height as u128 * 8 + u128::from(peak) / 2) / u128::from(peak))
+                    .max(1)
+            };
+            let units = units.min(height as u128 * 8).max(1);
+            let levels = (units.div_ceil(8) as usize).min(height);
+            let part = (units - (levels as u128 - 1) * 8) as usize;
+            (levels, part)
+        })
+        .collect();
+    let stacks: Vec<Vec<Option<Agent>>> = if stack_agents {
+        shown_entries
+            .iter()
+            .enumerate()
+            .map(|(position, entry)| {
+                let Some(breakdown) = rows[entry.row_index].agent_breakdown.as_deref() else {
+                    return Vec::new();
+                };
+                let mut values = BTreeMap::new();
+                for agent in breakdown {
+                    if let Some(total) = agent.metrics.total.filter(|&total| total > 0) {
+                        *values.entry(agent.agent).or_default() += u128::from(total);
+                    }
+                }
+                stacked_levels(&values, heights[position].0)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let glyphs = if term.ascii {
+        ["", "_", "_", "=", "=", "=", "#", "#", "#"]
+    } else {
+        ["", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+    };
+    for level in (1..=height).rev() {
+        let mut line = Line::default();
+        if level == height || level % 2 == 0 {
+            let tick_value = if root_scale {
+                let numerator = u128::from(peak) * (level as u128).pow(3);
+                let denominator = (height as u128).pow(3);
+                (numerator + denominator / 2) / denominator
+            } else {
+                (u128::from(peak) * level as u128 + height as u128 / 2) / height as u128
+            };
+            let tick = compact(tick_value, axis);
+            line.push(MUTED, format!("{tick:>axis$}"));
+        } else {
+            line.pad(axis);
+        }
+        line.push(RULE, if term.ascii { " |" } else { " │" });
+        for (position, &(levels, part)) in heights.iter().enumerate() {
+            if level > levels {
+                continue;
+            }
+            let top = level == levels;
+            let part = if top { part } else { 8 };
+            let height_glyph = if term.ascii {
+                if part >= 6 {
+                    "#"
+                } else if part >= 3 {
+                    "="
+                } else {
+                    "_"
+                }
+            } else if part < 8 {
+                glyphs[part]
+            } else {
+                "█"
+            };
+            let agent = if stack_agents {
+                stacks
+                    .get(position)
+                    .and_then(|stack| stack.get(level - 1))
+                    .copied()
+                    .flatten()
+            } else {
+                None
+            };
+            let glyph = if let Some(agent) = agent {
+                if top && part < 8 {
+                    height_glyph
+                } else if term.ascii {
+                    agent_visual(term, agent).0
+                } else if term.color {
+                    "█"
+                } else {
+                    agent_visual(term, agent).0
+                }
+            } else {
+                height_glyph
+            };
+            let color = agent.map_or(shown_entries[position].plain, |agent| {
+                agent_palette(agent).0
+            });
+            let start = axis + 2 + plot_start + position * slot + (slot - bar) / 2;
+            line.pad(start);
+            line.push(color, glyph.repeat(bar));
+        }
+        line.print(term, margin, &mut out)?;
+    }
+    let (corner, rule) = if term.ascii {
+        ("+", "-")
+    } else {
+        ("└", "─")
+    };
+    let mut baseline = Line::new(MUTED, format!("{:>axis$} ", 0));
+    baseline.push(RULE, format!("{corner}{}", rule.repeat(plot_width)));
+    baseline.print(term, margin, &mut out)?;
+    if count > shown {
+        Line::new(MUTED, format!("  Showing {shown} of {count} in the chart."))
+            .print(term, margin, &mut out)?;
+    }
+    Ok(())
+}
+
+fn build_breakdown_card(
+    label: &str,
+    row: &Row,
+    bold: &'static str,
+    ascii: bool,
+    width: usize,
+) -> Vec<Line> {
+    let (branch, end_rule) = if ascii {
+        ("+-", "+-")
+    } else {
+        ("├─", "╰─")
+    };
+    let glyph = if ascii { "*" } else { "■" };
+    let mark_width = match row.coverage {
+        Coverage::Complete => 0,
+        Coverage::Partial | Coverage::Unavailable => 2,
+    };
+    let content_width = width.saturating_sub(mark_width).max(1);
+    let total_text = row.metrics.total.map_or_else(
+        || "n/a".to_owned(),
+        |total| compact(u128::from(total), content_width.saturating_sub(4).max(1)),
+    );
+    let total_width = display_width(&total_text);
+    let label_max = content_width.saturating_sub(2 + total_width + 1).max(1);
+    let mut header = Line::new(bold, format!("{glyph} {}", fit_label(label, label_max)));
+    let total_style = if row.metrics.total.is_some() {
+        bold
+    } else {
+        MUTED
+    };
+    header.value(content_width, total_style, total_text);
+    match row.coverage {
+        Coverage::Complete => {}
+        Coverage::Partial => header.push(AMBER, " ~"),
+        Coverage::Unavailable => header.push(AMBER, " ?"),
+    }
+    let mut lines = vec![header];
+    let b = row.metrics;
+    let positive = |value: Option<u64>| value.filter(|&value| value > 0);
+    let children: Vec<_> = [
+        ("Cached", positive(b.cached_input)),
+        ("Cache write", positive(b.cache_write)),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| value.map(|value| (name, value)))
+    .collect();
+    if let Some(value) = positive(b.input) {
+        lines.push(card_metric_line(
+            width,
+            None,
+            "Input",
+            u128::from(value),
+            BOLD,
+        ));
+        let count = children.len();
+        for (child_index, (name, value)) in children.into_iter().enumerate() {
+            let prefix = if child_index + 1 == count {
+                end_rule
+            } else {
+                branch
+            };
+            lines.push(card_metric_line(
+                width,
+                Some(prefix),
+                name,
+                u128::from(value),
+                INK,
+            ));
+        }
+    } else {
+        for (name, value) in children {
+            lines.push(card_metric_line(width, None, name, u128::from(value), INK));
+        }
+    }
+    if let Some(value) = positive(b.output) {
+        lines.push(card_metric_line(
+            width,
+            None,
+            "Output",
+            u128::from(value),
+            BOLD,
+        ));
+        if let Some(value) = positive(b.reasoning) {
+            lines.push(card_metric_line(
+                width,
+                Some(end_rule),
+                "Reasoning",
+                u128::from(value),
+                INK,
+            ));
+        }
+    } else if let Some(value) = positive(b.reasoning) {
+        lines.push(card_metric_line(
+            width,
+            None,
+            "Reasoning",
+            u128::from(value),
+            INK,
+        ));
+    }
+    if let Some(ratio) = &row.cache_hit_ratio
+        && ratio.numerator > 0
+    {
+        let mut hit = Line::new(INK, "  Cache hit");
+        hit.value(
+            width,
+            ACCENT,
+            percent(u128::from(ratio.numerator), u128::from(ratio.denominator)),
+        );
+        lines.push(hit);
+    }
+    lines
+}
+
+fn card_metric_line(
+    width: usize,
+    prefix: Option<&str>,
+    name: &str,
+    value: u128,
+    style: &'static str,
+) -> Line {
+    let mut line = Line::default();
+    if let Some(prefix) = prefix {
+        line.push(RULE, format!("  {prefix} "));
+        line.push(MUTED, name);
+    } else {
+        line.push(INK, format!("  {name}"));
+    }
+    let available = width.saturating_sub(line.width() + 1).max(1);
+    line.value(width, style, compact(value, available));
+    line
+}
+
+fn reported_costs(
+    report: &Report,
+    term: Terminal,
+    margin: usize,
+    mut out: impl Write,
+) -> io::Result<()> {
+    let Some(remote) = &report.remote else {
+        return Ok(());
+    };
+    let mut costs = std::collections::BTreeMap::<(&str, Option<&str>), (u128, u128)>::new();
+    for source in &remote.sources {
+        for cost in &source.costs {
+            let entry = costs
+                .entry((cost.provider.as_str(), cost.model.as_deref()))
+                .or_default();
+            entry.0 += u128::from(cost.requests);
+            entry.1 += u128::from(cost.cost_micro_cents);
+        }
+    }
+    if costs.is_empty() {
+        return Ok(());
+    }
+    let mut entries: Vec<_> = costs
+        .into_iter()
+        .map(|((provider, model), (requests, micro_cents))| {
+            (
+                format!("{provider} / {}", model.unwrap_or("(unknown)")),
+                requests,
+                micro_cents,
+            )
+        })
+        .collect();
+    entries.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    writeln!(out)?;
+    let sep = if term.ascii { " | " } else { " · " };
+    let mut title = Line::new(BOLD, "Reported costs");
+    title.push(
+        MUTED,
+        format!("  {sep}  provider-reported, separate from tokens"),
+    );
+    title.print(term, margin, &mut out)?;
+
+    let label_width = entries
+        .iter()
+        .map(|(label, _, _)| display_width(label))
+        .max()
+        .unwrap_or(0)
+        .max(display_width("Provider / model"));
+    let requests: Vec<_> = entries
+        .iter()
+        .map(|(_, requests, _)| digits(*requests))
+        .collect();
+    let costs: Vec<_> = entries
+        .iter()
+        .map(|(_, _, micro_cents)| format!("{} USD", format_micro_cents_2(*micro_cents)))
+        .collect();
+    let requests_width = requests
+        .iter()
+        .map(String::len)
+        .max()
+        .unwrap_or(0)
+        .max(display_width("Requests"));
+    let cost_width = costs
+        .iter()
+        .map(String::len)
+        .max()
+        .unwrap_or(0)
+        .max(display_width("Cost (USD)"));
+    let table_width = 2 + label_width + 2 + requests_width + 2 + cost_width;
+    if table_width <= term.cols {
+        let mut header = Line::default();
+        header.push("", "  ");
+        header.push(MUTED, format!("{:<label_width$}", "Provider / model"));
+        header.push("", "  ");
+        header.push(MUTED, format!("{:>requests_width$}", "Requests"));
+        header.push("", "  ");
+        header.push(MUTED, format!("{:>cost_width$}", "Cost (USD)"));
+        header.print(term, margin, &mut out)?;
+        let (rule_char, rule_style) = if term.ascii {
+            ("-", RULE)
+        } else {
+            ("─", RULE)
+        };
+        Line::new(rule_style, rule_char.repeat(table_width)).print(term, margin, &mut out)?;
+        for (index, (label, _, _)) in entries.iter().enumerate() {
+            let mut line = Line::default();
+            line.push("", "  ");
+            line.push(INK, format!("{label:<label_width$}"));
+            line.push("", "  ");
+            line.push(MUTED, format!("{:>requests_width$}", requests[index]));
+            line.push("", "  ");
+            line.push(ACCENT, format!("{:>cost_width$}", costs[index]));
+            line.print(term, margin, &mut out)?;
+        }
+    } else {
+        for (index, (label, _, _)) in entries.iter().enumerate() {
+            Line::new(INK, format!("  {label}")).print(term, margin, &mut out)?;
+            let mut detail = Line::new(MUTED, "    ");
+            detail.push(ACCENT, costs[index].as_str());
+            detail.push(
+                MUTED,
+                format!("  {sep}  {} requests", digits(entries[index].1)),
+            );
+            detail.print(term, margin, &mut out)?;
+        }
+    }
+    Ok(())
+}
+
+fn coverage_summary(
+    report: &Report,
+    term: Terminal,
+    margin: usize,
+    noun: &str,
+    mut out: impl Write,
+) -> io::Result<()> {
+    if report.coverage == Coverage::Complete {
+        return Ok(());
+    }
+    writeln!(out)?;
+    let sep = if term.ascii { "|" } else { "·" };
+    let mut line = Line::new(
+        AMBER,
+        match report.coverage {
+            Coverage::Complete => unreachable!(),
+            Coverage::Partial => "~ Partial coverage",
+            Coverage::Unavailable => "? Coverage unavailable",
+        },
+    );
+    let count = report.rows.len();
+    let unavailable = report
+        .rows
+        .iter()
+        .filter(|row| row.coverage == Coverage::Unavailable)
+        .count();
+    if unavailable > 0 {
+        line.push(
+            MUTED,
+            format!(
+                "  {sep}  {unavailable} of {count} {} unavailable",
+                if count == 1 {
+                    noun.to_owned()
+                } else {
+                    format!("{noun}s")
+                }
+            ),
+        );
+    }
+    let partial = report
+        .rows
+        .iter()
+        .filter(|row| row.coverage == Coverage::Partial)
+        .count();
+    if partial > 0 {
+        line.push(
+            MUTED,
+            format!(
+                "  {sep}  {partial} of {count} {} partial",
+                if count == 1 {
+                    noun.to_owned()
+                } else {
+                    format!("{noun}s")
+                }
+            ),
+        );
+    }
+    if report.coverage == Coverage::Partial {
+        line.push(MUTED, format!("  {sep}  shares use known totals"));
+    }
+    line.print(term, margin, &mut out)
 }
 
 fn agent_visual(term: Terminal, agent: Agent) -> (&'static str, &'static str, &'static str) {
@@ -1246,6 +2352,10 @@ fn bucket_label(bucket: &Bucket, max_len: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use crate::{chart::stacked_levels, usage::Agent};
+
     use super::{Line, display_width};
 
     #[test]
@@ -1268,5 +2378,19 @@ mod tests {
         line.print(term, 0, &mut out).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert_eq!(text, "界界\n界\n");
+    }
+
+    #[test]
+    fn short_stacked_bars_use_the_dominant_agent_instead_of_neutral() {
+        let values = BTreeMap::from([(Agent::Codex, 40), (Agent::OpenCode, 60)]);
+        assert_eq!(stacked_levels(&values, 1), vec![Some(Agent::OpenCode)]);
+        let values = BTreeMap::from([
+            (Agent::ClaudeCode, 25),
+            (Agent::Codex, 50),
+            (Agent::OpenCode, 100),
+        ]);
+        let stack = stacked_levels(&values, 2);
+        assert_eq!(stack.len(), 2);
+        assert!(stack.iter().all(Option::is_some));
     }
 }

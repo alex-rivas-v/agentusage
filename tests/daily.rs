@@ -64,6 +64,9 @@ impl Fixture {
 
     fn daily(&self, args: &[&str], exit: i32) -> Value {
         let mut command = vec!["daily", "--json", "--timezone", "utc"];
+        if !args.iter().any(|arg| *arg == "--from" || *arg == "--to") {
+            command.extend(["--from", "2025-01-01"]);
+        }
         command.extend_from_slice(args);
         let output = self.run(&command);
         assert_eq!(output.status.code(), Some(exit));
@@ -112,7 +115,7 @@ fn counts_inclusive_usage_once_and_preserves_zero_and_gaps() {
     assert!(output["rows"][1]["metrics"]["total"].is_null());
     assert_eq!(output["rows"][2]["metrics"]["total"], 0);
     assert_eq!(
-        source.report(&["--to", "2025-01-01"], 0)["rows"]
+        source.report(&["--from", "2025-01-01", "--to", "2025-01-01"], 0)["rows"]
             .as_array()
             .unwrap()
             .len(),
@@ -127,7 +130,7 @@ fn isolates_malformed_and_truncated_data_from_the_output() {
         "{FIXTURE}broken SYNTHETIC_PRIVATE_SENTINEL\n{{\"type\":\"SYNTHETIC_PRIVATE_SENTINEL\""
     );
     source.write("archived_sessions", &bytes);
-    let output = source.report(&["--to", "2025-01-01"], 1);
+    let output = source.report(&["--from", "2025-01-01", "--to", "2025-01-01"], 1);
     assert_eq!(output["rows"][0]["metrics"]["total"], 120);
     assert_eq!(output["sources"][0]["invalid"], 1);
     assert_eq!(
@@ -193,7 +196,7 @@ fn missing_input_stays_unknown_with_known_output() {
         "sessions",
         &FIXTURE.replacen("\"input_tokens\":100,", "", 1),
     );
-    let output = source.report(&["--to", "2025-01-01"], 1);
+    let output = source.report(&["--from", "2025-01-01", "--to", "2025-01-01"], 1);
     assert_eq!(output["rows"][0]["metrics"]["output"], 20);
     assert!(output["rows"][0]["metrics"]["input"].is_null());
     assert!(output["rows"][0]["metrics"]["total"].is_null());
@@ -242,14 +245,26 @@ fn local_date_conversion_and_unavailable_agent_selection() {
         .env("OPENCODE_DB", source.0.join("opencode.db"))
         .env("TZ", "Etc/GMT-2")
         .args([
-            "daily", "--local", "--json", "--agent", "codex", "--agent", "opencode",
+            "daily",
+            "--local",
+            "--json",
+            "--agent",
+            "codex",
+            "--agent",
+            "opencode",
+            "--from",
+            "2025-01-01",
+            "--to",
+            "2025-01-03",
         ])
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["timezone"], "local");
-    assert_eq!(value["from"], "2025-01-02");
+    assert_eq!(value["from"], "2025-01-01");
+    assert_eq!(value["rows"][1]["key"]["from"], "2025-01-02");
+    assert_eq!(value["rows"][1]["metrics"]["total"], 120);
     assert_eq!(value["sources"][1]["agent"], "opencode");
     assert_eq!(value["sources"][1]["reasons"][0], "unsafe_sqlite");
 }
@@ -303,7 +318,7 @@ fn incomplete_cumulative_vectors_preserve_increments_with_partial_coverage() {
             data.push_str(&format!("{row}\n"));
         }
         source.write("sessions", &data);
-        let r = source.report(&["--to", "2025-01-01"], 1);
+        let r = source.report(&["--from", "2025-01-01", "--to", "2025-01-01"], 1);
         assert_eq!(
             r["sources"][0]["reasons"],
             serde_json::json!(["incomplete_record"])
@@ -680,7 +695,16 @@ fn metadata_updates_and_copied_fork_metadata_are_distinguished() {
         &child_data,
     );
 
-    let output = source.run(&["models", "--json", "--timezone", "utc", "--agent", "codex"]);
+    let output = source.run(&[
+        "models",
+        "--json",
+        "--timezone",
+        "utc",
+        "--agent",
+        "codex",
+        "--to",
+        "2025-01-03",
+    ]);
     assert_eq!(output.status.code(), Some(0));
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["sources"][0]["reasons"], serde_json::json!([]));

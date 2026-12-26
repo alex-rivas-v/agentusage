@@ -18,8 +18,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::{
-    FetchOutcome, OPENCODE_INTEGRATION, OPENCODE_PROVIDER, QuotaMeter, ReportedCost, Request,
-    fallback, new_source, process, remote_status,
+    FetchOutcome, OPENCODE_INTEGRATION, OPENCODE_PROVIDER, QuotaMeter, RemoteSource, ReportedCost,
+    Request, fallback, new_source, process, remote_status,
 };
 use crate::{
     report::Group,
@@ -76,6 +76,22 @@ struct CurlClient;
 
 impl HttpClient for CurlClient {
     fn get(&self, url: &str, bearer: &str, max_bytes: usize) -> Result<HttpResponse, HttpError> {
+        match self.get_once(url, bearer, max_bytes) {
+            Err(HttpError::Timeout | HttpError::Unavailable) => {
+                self.get_once(url, bearer, max_bytes)
+            }
+            result => result,
+        }
+    }
+}
+
+impl CurlClient {
+    fn get_once(
+        &self,
+        url: &str,
+        bearer: &str,
+        max_bytes: usize,
+    ) -> Result<HttpResponse, HttpError> {
         if !(matches!(url, ME_URL | QUOTA_URL)
             || matches!(url.strip_prefix(EXPORT_URL), Some("7d" | "30d" | "90d")))
             || !valid_token(bearer)
@@ -210,12 +226,16 @@ fn verify(client: &dyn HttpClient, key: &str) -> Result<(), &'static str> {
 }
 
 pub(super) fn fetch(request: &Request<'_>) -> FetchOutcome {
+    let quota_key = env::var("OPENCODE_GO_API_KEY").ok();
+    let executable = env::var_os("AGENTUSAGE_OPENCODE_BIN")
+        .or_else(|| env::var_os("OPENCODE_BIN"))
+        .unwrap_or_else(|| OsString::from("opencode"));
     if matches!(request.group, Group::Sessions) {
-        return fallback(
-            Agent::OpenCode,
-            OPENCODE_PROVIDER,
-            OPENCODE_INTEGRATION,
-            "remote_unsupported_dimension",
+        return fetch_quota_only(
+            request,
+            &CurlClient,
+            run_cli_limits(&executable, CLI_TIMEOUT),
+            quota_key.as_deref(),
         );
     }
     let Some(range) = select_range(request) else {
@@ -226,14 +246,10 @@ pub(super) fn fetch(request: &Request<'_>) -> FetchOutcome {
             "remote_unsupported_range",
         );
     };
-    let quota_key = env::var("OPENCODE_GO_API_KEY").ok();
     let (usage_key, storage_reason) = match config::usage_key() {
         Ok(key) => (key, None),
         Err(reason) => (None, Some(reason)),
     };
-    let executable = env::var_os("AGENTUSAGE_OPENCODE_BIN")
-        .or_else(|| env::var_os("OPENCODE_BIN"))
-        .unwrap_or_else(|| OsString::from("opencode"));
     let mut outcome = fetch_with(
         request,
         range,
@@ -273,17 +289,13 @@ fn select_range(request: &Request<'_>) -> Option<&'static str> {
     }
 }
 
-fn fetch_with(
-    request: &Request<'_>,
-    range: &'static str,
+fn apply_quota(
+    source: &mut RemoteSource,
+    reasons: &mut BTreeSet<&'static str>,
     client: &dyn HttpClient,
     native: Result<Vec<QuotaMeter>, &'static str>,
     quota_key: Option<&str>,
-    usage_key: Option<&str>,
-) -> FetchOutcome {
-    let mut source = new_source(Agent::OpenCode, OPENCODE_PROVIDER, OPENCODE_INTEGRATION);
-    source.freshness = Some(request.now);
-    let mut reasons = BTreeSet::new();
+) {
     let quota = native
         .map(|meters| ("opencode-cli", meters))
         .or_else(|reason| {
@@ -303,6 +315,39 @@ fn fetch_with(
             reasons.insert(reason);
         }
     }
+}
+
+fn fetch_quota_only(
+    request: &Request<'_>,
+    client: &dyn HttpClient,
+    native: Result<Vec<QuotaMeter>, &'static str>,
+    quota_key: Option<&str>,
+) -> FetchOutcome {
+    let mut source = new_source(Agent::OpenCode, OPENCODE_PROVIDER, OPENCODE_INTEGRATION);
+    source.freshness = Some(request.now);
+    let mut reasons = BTreeSet::new();
+    apply_quota(&mut source, &mut reasons, client, native, quota_key);
+    source.reasons.extend(reasons);
+    source.reasons.insert("remote_unsupported_dimension");
+    FetchOutcome {
+        source,
+        status: None,
+        records: Vec::new(),
+    }
+}
+
+fn fetch_with(
+    request: &Request<'_>,
+    range: &'static str,
+    client: &dyn HttpClient,
+    native: Result<Vec<QuotaMeter>, &'static str>,
+    quota_key: Option<&str>,
+    usage_key: Option<&str>,
+) -> FetchOutcome {
+    let mut source = new_source(Agent::OpenCode, OPENCODE_PROVIDER, OPENCODE_INTEGRATION);
+    source.freshness = Some(request.now);
+    let mut reasons = BTreeSet::new();
+    apply_quota(&mut source, &mut reasons, client, native, quota_key);
 
     let usage = credential(usage_key).and_then(|key| {
         verify(client, key)?;
@@ -1315,8 +1360,14 @@ mod tests {
 
     #[test]
     fn unsupported_dimensions_and_old_ranges_fall_back_without_network() {
-        let sessions = request(Group::Sessions, None);
-        let outcome = fetch(&sessions);
+        let http = FakeHttp::new();
+        let quota = parse_quota(QUOTA.as_bytes()).unwrap();
+        let outcome = fetch_quota_only(
+            &request(Group::Sessions, None),
+            &http,
+            Ok(quota),
+            Some("quota-SENTINEL"),
+        );
         assert!(
             outcome
                 .source
@@ -1324,6 +1375,9 @@ mod tests {
                 .contains("remote_unsupported_dimension")
         );
         assert!(outcome.status.is_none());
+        assert_eq!(outcome.source.quota_coverage, Coverage::Complete);
+        assert_eq!(outcome.source.quota.len(), 3);
+        assert!(http.calls.borrow().is_empty());
 
         let old = request(
             Group::Daily,

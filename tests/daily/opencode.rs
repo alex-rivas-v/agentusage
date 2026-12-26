@@ -117,7 +117,16 @@ fn wal_commit_is_visible_pending_write_is_not_and_source_is_unchanged() {
     let empty = f.daily(&["--agent", "opencode", "--from", "2025-01-02"], 1);
     assert_eq!(empty["rows"], json!([]));
     assert_eq!(empty["unattributed"], r["unattributed"]);
-    let out = f.run(&["daily", "--agent", "opencode"]);
+    let out = f.run(&[
+        "daily",
+        "--agent",
+        "opencode",
+        "--from",
+        "2025-01-01",
+        "--to",
+        "2025-01-03",
+        "--verbose",
+    ]);
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("whole scan") && text.contains("464 tokens"));
     assert!(!text.contains("SYNTHETIC_PRIVATE_SENTINEL") && out.stderr.is_empty());
@@ -229,7 +238,7 @@ fn default_daily_combines_agents_and_respects_explicit_selection() {
     let f = Fixture::new();
     let db = database(&f);
     f.write("sessions", FIXTURE);
-    let r = f.daily(&["--to", "2025-01-01"], 0);
+    let r = f.daily(&["--from", "2025-01-01", "--to", "2025-01-01"], 0);
     assert_eq!(r["sources"].as_array().unwrap().len(), 2);
     assert_eq!(r["rows"][0]["metrics"]["total"], 143);
     assert!(r["rows"][0]["metrics"]["reported_total"].is_null());
@@ -240,7 +249,17 @@ fn default_daily_combines_agents_and_respects_explicit_selection() {
     db.execute_batch("UPDATE session_v2 SET tokens_input=11")
         .unwrap();
     assert_eq!(f.daily(&[], 1)["unattributed"][0]["session"], "s2");
-    let codex = f.daily(&["--agent", "codex", "--to", "2025-01-01"], 0);
+    let codex = f.daily(
+        &[
+            "--agent",
+            "codex",
+            "--from",
+            "2025-01-01",
+            "--to",
+            "2025-01-01",
+        ],
+        0,
+    );
     assert_eq!(codex["unattributed"], json!([]));
     assert_eq!(codex["rows"][0]["metrics"]["total"], 120);
 }
@@ -460,7 +479,16 @@ fn concurrent_database_startup_retries_to_a_consistent_snapshot() {
 
     let child = f
         .command()
-        .args(["daily", "--json", "--timezone", "utc"])
+        .args([
+            "daily",
+            "--json",
+            "--timezone",
+            "utc",
+            "--from",
+            "2025-01-01",
+            "--to",
+            "2025-01-01",
+        ])
         .args(AGENT)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

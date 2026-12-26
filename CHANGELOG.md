@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.1
+
+### Changed
+
+- Redesigned the `models` terminal view with full-width vertical token-share bars, a taller 10-level chart, a compact legend grid, an optional `--breakdown` card grid that hides zero-valued metrics, an optional `--costs` table (combinable with `--breakdown`), and a clearer aligned reported-cost table. When model usage spans 16x or more, the chart uses a labeled cube-root scale with real-value axis ticks so smaller models stay visible while the largest stays full height. Terminal cost amounts now round to two decimals; JSON keeps its exact values.
+- Codex remote quota is now still collected for `sessions`, `models` and model-filtered reports while their usage falls back to local records. Quota headers and bars use each agent's color, distinguishing Codex from OpenCode.
+- Interactive dashboards, model, session and calendar reports now pause at the first screenful so the charts remain visible; use Space, Enter or the Down arrow to continue and `q` to quit. Redirected and JSON output stay unpaged.
+- Remote provider fetches now retry once on a transient cold-start timeout or unavailable result (and curl requests retry once on timeout/unavailable), preventing the first run after idle in WSL2 from falling back to incomplete local data when the warmed second attempt succeeds.
+- `models` now defaults to the last 30 calendar days ending on `--to` or today, and accepts `--days` (7, 30, 60 or 90) to widen or narrow the window. An explicit `--from` keeps the open-ended historical behavior and conflicts with `--days`.
+- `sessions` now uses the same dashboard-style view and 30-day default window as `models`, except it charts the latest 20 sessions by recent activity with agent colors and keeps `s1`-style labels. `--breakdown` adds per-session cards and `--table` restores the full existing table with every session. OpenCode quota is also collected for sessions while their usage and costs stay local.
+- `daily`, `weekly` and `monthly` now use the same dashboard-style chart, default 30-day window, `--days` support, pager and optional `--breakdown`/`--costs` views as `models`, with `--table` restoring the full existing calendar table. Calendar bars and the overview dashboard keep each period's total height and are stacked by agent color with an agent legend and distinct glyphs without color; when a bar is too short to split between all agents, it uses the dominant agent's color instead of a neutral grey. JSON and `--table` keep all periods.
+
 ## 0.1.0 — Initial public release
 
 AgentUsage is a privacy-first Rust CLI for inspecting token usage and subscription quotas recorded by Codex and OpenCode on Linux x86_64, including WSL2.

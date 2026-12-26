@@ -73,6 +73,11 @@ pub fn format_micro_cents_u128(micro_cents: u128) -> String {
     format!("{whole}.{digits}")
 }
 
+pub fn format_micro_cents_2(micro_cents: u128) -> String {
+    let cents = (micro_cents + 500_000) / 1_000_000;
+    format!("{}.{:02}", cents / 100, cents % 100)
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct RemoteSource {
     pub agent: Agent,
@@ -124,11 +129,27 @@ pub struct Request<'a> {
     pub now: DateTime<Utc>,
 }
 
-pub fn fetch(agent: Agent, request: &Request<'_>) -> Option<FetchOutcome> {
+fn fetch_once(agent: Agent, request: &Request<'_>) -> Option<FetchOutcome> {
     match agent {
         Agent::Codex => Some(codex::fetch(request)),
         Agent::OpenCode => Some(opencode::fetch(request)),
         Agent::ClaudeCode => None,
+    }
+}
+
+pub fn fetch(agent: Agent, request: &Request<'_>) -> Option<FetchOutcome> {
+    let first = fetch_once(agent, request);
+    let transient = first.as_ref().is_some_and(|outcome| {
+        outcome
+            .source
+            .reasons
+            .iter()
+            .any(|reason| matches!(*reason, "remote_timeout" | "remote_unavailable"))
+    });
+    if transient {
+        fetch_once(agent, request)
+    } else {
+        first
     }
 }
 

@@ -114,10 +114,10 @@ Setup and every export check the [credential](https://opencode.ai/docs/console/a
 | Command | Output |
 |---|---|
 | `agentusage`, `agentusage overview` | One-shot Vista dashboard using global usage and subscription quotas with local fallback. |
-| `agentusage daily`, `weekly`, `monthly` | Calendar totals by day, ISO week (Monday start), or month. |
-| `agentusage sessions`, `models`, `agents` | Totals grouped by session, provider and model, or agent. Singular aliases are accepted. |
+| `agentusage daily`, `weekly`, `monthly` | Calendar totals grouped by day, ISO week (Monday start), or month. Defaults to the last 30 days with a dashboard-style stacked agent chart; add `--breakdown` for token cards, `--costs` for reported costs, or `--table` for the full existing table. |
+| `agentusage sessions`, `models`, `agents` | Totals grouped by session, provider and model, or agent. `models` defaults to the last 30 days and renders token-share bars; add `--breakdown` for per-model token cards and `--costs` for reported costs. `sessions` defaults to the last 30 days and charts the latest 20 sessions; add `--breakdown` for token cards or `--table` for the full existing session table. |
 | `agentusage chart` | Alias of the Vista dashboard for 7, 30, 60, or 90 days. The default is 7; supports `--metric`. |
-| `agentusage --days 7\|30\|60\|90` | Select the Vista period for the dashboard or chart. The default is 7. |
+| `agentusage --days 7\|30\|60\|90` | Select the Vista period for the dashboard or chart (default 7), or the models/sessions/calendar window (default 30). |
 | `agentusage --local` | Strictly offline local-only execution: no network, provider authentication subprocesses or remote credential access. |
 | `agentusage --remote` | Redundant compatibility flag; remote-first reporting is already the default. Conflicts with `--local`. |
 | `agentusage setup opencode` | Verify and store a dedicated history key in Secret Service or, with explicit consent, the credentials file. |
@@ -125,9 +125,9 @@ Setup and every export check the [credential](https://opencode.ai/docs/console/a
 | `agentusage disconnect opencode` | Clear the AgentUsage history credential from the keyring and credentials file. |
 | `agentusage --help`, `--version` | Usage information or the installed version. |
 
-Configuration commands reject report flags. Common report options: `--days 7|30|60|90` (dashboard/chart period, default 7), `--to DATE`, repeatable `--agent` and exact repeatable `--model` filters, `--timezone utc|local`, `--json`, `--ascii`, `--no-color` and `--verbose`. `--from` is available on daily/weekly/monthly/session/model/agent reports, not on the dashboard or chart.
+Configuration commands reject report flags. Common report options: `--days 7|30|60|90` (dashboard/chart period, default 7; models/sessions/calendar window, default 30), `--to DATE`, repeatable `--agent` and exact repeatable `--model` filters, `--timezone utc|local`, `--json`, `--ascii`, `--no-color` and `--verbose`. `models` also accepts `--breakdown` to add the per-model token breakdown cards and `--costs` to add the provider-reported cost table; both are omitted by default, can be combined, and conflict with `--json`. `sessions` accepts `--breakdown` for per-session cards or `--table` for the full existing session table; both are omitted by default and conflict with `--json`, and `--breakdown` also conflicts with `--table`. `daily`, `weekly` and `monthly` accept `--breakdown` for per-period cards, `--costs` for reported costs, or `--table` for the full existing calendar table; these are omitted by default, `--breakdown` and `--costs` can be combined, and all conflict with `--json` while `--breakdown` conflicts with `--table`. `--from` is available on daily/weekly/monthly/session/model/agent reports, not on the dashboard or chart.
 
-Reports, charts, and the dashboard accept repeatable `--agent` and exact, repeatable `--model` filters. Reports take inclusive `--from` and `--to` dates. The chart and dashboard accept `--days` (7, 30, 60 or 90; default 7) and `--to`, deriving the start date from the selected window. Chart metrics are `total`, `input`, `output`, `cached`, and `reasoning`. Global filters and `--json` work without an explicit subcommand, defaulting to the overview dashboard.
+Reports, charts, and the dashboard accept repeatable `--agent` and exact, repeatable `--model` filters. Reports take inclusive `--from` and `--to` dates. The chart and dashboard accept `--days` (7, 30, 60 or 90; default 7) and `--to`, deriving the start date from the selected window. `models`, `sessions`, `daily`, `weekly` and `monthly` default to the last 30 days ending on `--to` or today, accept `--days` (7, 30, 60 or 90), and cannot combine `--days` with `--from`; an explicit `--from` keeps the open-ended historical range. The `sessions` chart shows the latest 20 sessions by recent activity; older sessions remain in JSON and `--table`. Chart metrics are `total`, `input`, `output`, `cached`, and `reasoning`. Global filters and `--json` work without an explicit subcommand, defaulting to the overview dashboard.
 
 ### Command examples
 

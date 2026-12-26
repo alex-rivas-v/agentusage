@@ -1,7 +1,7 @@
 use std::io::{self, Write};
 
 use crate::{
-    remote::format_micro_cents_u128,
+    remote::format_micro_cents_2,
     report::{Report, RowKey},
     usage::Coverage,
 };
@@ -221,7 +221,7 @@ pub fn details(report: &Report, mut out: impl Write) -> io::Result<()> {
                     "    cost {} {}: {} {} requests",
                     source.provider,
                     model.as_deref().unwrap_or("(unknown)"),
-                    format_micro_cents_u128(micro_cents),
+                    format_micro_cents_2(micro_cents),
                     digits(requests)
                 )?;
             }

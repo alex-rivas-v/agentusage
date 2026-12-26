@@ -681,8 +681,8 @@ fn dashboard_days_ranges_and_chart_alias_share_the_same_vista_visualization() {
     for args in [
         &["--days", "8"][..],
         &["chart", "--days", "8"],
-        &["daily", "--days", "7"],
         &["setup", "opencode", "--days", "7"],
+        &["daily", "--days", "8"],
     ] {
         let output = f.command().args(args).output().unwrap();
         assert_eq!(output.status.code(), Some(2), "{args:?}");
